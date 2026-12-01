@@ -146,6 +146,47 @@ Por exemplo, ao clicar em *Pular etapa* durante a etapa 2, o painel envia `actio
 
 Na implantação do projeto, o painel foi identificado em `/opt/fermentacao/app` na VM, com backend Node.js/TypeScript, contêiner `fermentacao-painel-1` e porta HTTP interna padrão 8090. A consulta `GET /api/recipe?device=fermentador01` é um ponto de verificação do estado visto pelo painel. A porta HTTP do painel e a URI MQTT do ESP32 atendem protocolos distintos. O código do backend e a configuração de implantação são mantidos fora desta branch. Os nomes da implantação servem de referência para quem estiver operando a VM.
 
+## Alertas no Telegram
+
+O ESP32 envia as mensagens diretamente ao Telegram pelo Wi-Fi externo. O envio usa HTTPS com validação de certificado e depende da hora sincronizada pelo SNTP do firmware. O bot inicia desativado e só envia mensagens ao chat configurado.
+
+| Evento | Quando o bot avisa |
+|---|---|
+| Inicialização | Assim que o ESP32 se conecta e consegue entregar a primeira mensagem ao chat |
+| Temperatura fora da faixa | Quando uma medição válida permanece acima de `alvo + diferencial de resfriamento` ou abaixo de `alvo − diferencial de aquecimento` por 900 s (15 min) por padrão. O prazo reinicia quando a temperatura volta à faixa, o alvo ou limite relevante muda, ou há uma espera do controle |
+| Falha no controle térmico | Quando o firmware detecta falha do DS18B20, erro no acionamento dos relés, configuração inválida ou para de atualizar o estado do controle. Há uma tolerância de 15 s para o DS18B20 ao ligar |
+| iSpindel atrasado | Quando não chega uma leitura válida dentro de `CONFIG_BEER_ISPINDEL_STALE_SECONDS` (600 s por padrão). Antes da primeira leitura, conta desde a partida do ESP32 |
+| Normalização | Quando a temperatura volta à faixa, a indicação de falha térmica desaparece ou o iSpindel volta a enviar. Desativar o controle encerra o alerta de desvio com uma mensagem específica |
+
+Cada tipo de alerta registra uma ocorrência e sua normalização. Se o Wi-Fi cair, a primeira ocorrência pendente de cada tipo fica na memória até o envio ou até o ESP32 reiniciar. Em caso de falha no envio, a próxima tentativa ocorre após pelo menos 30 s.
+
+### Configurar o bot
+
+1. No Telegram, abra [@BotFather](https://t.me/BotFather), envie `/newbot` e guarde o token. Abra a conversa privada com o bot novo e envie `/start`.
+2. No PowerShell, obtenha o ID da conversa. Digite o token somente quando aparecer o prompt. Copie o `id` da conversa `private`.
+
+   ```powershell
+   $token = [System.Net.NetworkCredential]::new('', (Read-Host 'Token do bot' -AsSecureString)).Password
+   $updates = Invoke-RestMethod -Uri "https://api.telegram.org/bot$token/getUpdates"
+   $updates.result | ForEach-Object { $_.message.chat } | Select-Object id, type -Unique
+   Remove-Variable token, updates
+   ```
+
+3. No terminal ESP-IDF, execute `idf.py menuconfig`. Em **Beer Monitor - Telegram alerts**, habilite **Enable Telegram alerts**, preencha **Bot token from BotFather** e **Numeric destination chat ID** e salve. O token fica no `sdkconfig` local e no firmware compilado. Mantenha ambos privados.
+4. Grave com `idf.py -p COMx flash monitor`, usando a porta do ESP32. Conecte o ESP32 a um Wi-Fi externo com internet. Confirme a mensagem **monitoramento por Telegram iniciado** no chat e `TELEGRAM: Mensagem entregue` no monitor serial.
+
+### Testar os alertas
+
+Faça os testes em bancada, sem uma fermentação em andamento e com as cargas de aquecimento e refrigeração desconectadas.
+
+| Teste | Como reproduzir | Resultado esperado |
+|---|---|---|
+| Temperatura fora da faixa | Temporariamente, coloque **Continuous temperature deviation before alert** em 30 s e grave. No portal local, inicie uma receita de teste com uma etapa e alvo alguns graus acima da temperatura ambiente, além da histerese | Após a espera do controle e 30 s contínuos fora da faixa, chega um alerta com temperatura medida, alvo e limites. Ao trazer o sensor de volta à faixa, chega a normalização |
+| DS18B20 | Com o controle ativo e após os primeiros 15 s do ESP32, interrompa a leitura do DS18B20. Restabeleça a conexão depois de receber o alerta | A falha e depois a recuperação chegam ao chat |
+| iSpindel | Aguarde uma leitura válida no painel, desligue o iSpindel e aguarde o prazo configurado a partir dessa leitura. Depois, ligue-o e aguarde o próximo envio | O bot avisa no vencimento do prazo e novamente quando chegar uma leitura nova e válida |
+
+Ao terminar, volte **Continuous temperature deviation before alert** para o prazo de produção e grave o firmware. Se o envio não chegar, confira no monitor se houve sincronização NTP e se `TELEGRAM` mostra erro HTTP. Um `401` pede revisão do token. Um `400` ou `403` pede revisão do ID e da conversa iniciada com `/start`.
+
 ## Mapa do código
 
 | Área | Arquivos |
@@ -157,3 +198,4 @@ Na implantação do projeto, o painel foi identificado em `/opt/fermentacao/app`
 | Receita, persistência, transições e validação | [FermentationRecipe.c](main/FermentationRecipe.c), [FermentationRecipeLogic.c](main/FermentationRecipeLogic.c), [FermentationRecipeJson.c](main/FermentationRecipeJson.c) |
 | Relógio, TFT e toque | [RtcClock.c](main/RtcClock.c), [DisplayTest.c](main/DisplayTest.c), [Mar2406Display.c](main/Mar2406Display.c), [Mar2406Touch.c](main/Mar2406Touch.c) |
 | Interfaces de operação | [LocalWebUi.c](main/LocalWebUi.c), [index.html](main/web/index.html), [BrokerMqtt.c](main/BrokerMqtt.c) |
+| Alertas no Telegram | [TelegramAlerts.c](main/TelegramAlerts.c) |

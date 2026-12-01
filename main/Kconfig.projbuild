@@ -66,6 +66,41 @@ menu "Beer Monitor - Wi-Fi and iSpindel"
     endif
 endmenu
 
+menu "Beer Monitor - Telegram alerts"
+    config BEER_TELEGRAM_ALERTS
+        bool "Enable Telegram alerts"
+        depends on BEER_WIFI_UPLINK_ENABLED && MBEDTLS_CERTIFICATE_BUNDLE && ESP_HTTP_CLIENT_ENABLE_HTTPS
+        default n
+        help
+            Send alerts from the ESP32 using the external Wi-Fi and HTTPS.
+            Uses the system time synchronized by the existing SNTP service.
+
+    if BEER_TELEGRAM_ALERTS
+
+    config BEER_TELEGRAM_BOT_TOKEN
+        string "Bot token from BotFather"
+        default ""
+        help
+            Keep this credential private. Stored in the local sdkconfig and firmware.
+
+    config BEER_TELEGRAM_CHAT_ID
+        string "Numeric destination chat ID"
+        default ""
+        help
+            Send /start to the bot, then obtain message.chat.id via getUpdates.
+
+    config BEER_TELEGRAM_DEVIATION_SECONDS
+        int "Continuous temperature deviation before alert (seconds)"
+        range 15 86400
+        default 900
+        help
+            A temperature outside the current hysteresis band must persist on
+            the same side of the target. Scheduled compressor and changeover
+            waits do not count. Faults are reported separately.
+
+    endif
+endmenu
+
 menu "Beer Monitor - Temperature control"
 
     config BEER_CONTROL_ENABLED

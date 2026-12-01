@@ -14,6 +14,7 @@
 #include "FermentationRecipe.h"
 #include "CaptivePortal.h"
 #include "BrokerMqtt.h"
+#include "TelegramAlerts.h"
 
 static const char *TAG = "ISPINDEL";
 
@@ -45,6 +46,7 @@ void app_main(void) {
                  esp_err_to_name(portalResult));
     display_test_start();
     broker_mqtt_start();
+    telegram_alerts_start();
 
     ESP_LOGI(TAG, "Receptor Wi-Fi/HTTP pronto; porta %u", BREW_HTTP_PORT);
 }
