@@ -62,7 +62,7 @@ A NVS guarda a receita e o progresso no início, nas transições, no cancelamen
 
 ## Compilar, gravar e configurar
 
-O projeto usa C, ESP-IDF e o alvo `esp32`. O manifesto aceita ESP-IDF ≥ 5.0, e a resolução registrada usa **ESP-IDF 6.0.0 e LVGL 9.3.0**. O gerenciador de componentes resolve também OneWire, DS18B20, cJSON e o cliente MQTT. A tabela de partições reserva espaço para NVS, dados de rádio e a aplicação `factory`. [Dependências](main/idf_component.yml) · [Configurações padrão](sdkconfig.defaults) · [Partições](partitions.csv)
+O projeto usa C, ESP-IDF e o alvo `esp32`. O manifesto aceita ESP-IDF ≥ 5.0, e a resolução registrada usa **ESP-IDF 6.0.0 e LVGL 9.3.0**. O gerenciador de componentes resolve também OneWire, DS18B20, cJSON e o cliente MQTT. A tabela de partições reserva espaço para NVS, dados de rádio, a aplicação `factory` e a partição circular `telemetry` (192 KiB) usada como buffer local offline. [Dependências](main/idf_component.yml) · [Configurações padrão](sdkconfig.defaults) · [Partições](partitions.csv)
 
 1. Abra um terminal ESP-IDF na raiz do repositório. Em um clone novo, execute `idf.py set-target esp32`. Em uma instalação já configurada para esse alvo, prossiga direto para `menuconfig` para preservar a configuração local.
 2. Execute `idf.py menuconfig` e ajuste os menus abaixo. As senhas reais ficam no `sdkconfig` local, fora do Git.
@@ -101,7 +101,7 @@ Uma leitura aceita recebe HTTP 200 com `accepted: true` e os mesmos `sensor_id`,
 
 ## MQTT entre o ESP32 e a VM
 
-O navegador remoto acessa o painel web. O serviço do painel troca mensagens com o broker para obter as leituras e solicitar ações ao ESP32. Do lado do dispositivo, uma única conexão MQTT 3.1.1 atende os dois sentidos. A receita e o controle térmico continuam executando no ESP32 quando essa conexão cai. As amostras permanecem disponíveis localmente, mas o firmware não mantém um histórico persistente para reenviar todo o período offline.
+O navegador remoto acessa o painel web. O serviço do painel troca mensagens com o broker para obter as leituras e solicitar ações ao ESP32. Do lado do dispositivo, uma única conexão MQTT 3.1.1 atende os dois sentidos. A receita e o controle térmico continuam executando no ESP32 quando essa conexão cai. Durante quedas de internet ou indisponibilidade do broker, o firmware grava cada amostra de telemetria com seu `timestamp` (UTC do sistema ou do RTC DS3232M) em um buffer circular persistente na partição `telemetry` da flash (até 752 amostras garantidas em 192 KiB; em caso de lotação, sobrescreve o setor mais antigo). Quando a conexão MQTT volta, o firmware reenvia as amostras guardadas em ordem cronológica (FIFO) com QoS 1 e só marca cada amostra como enviada após a confirmação do broker (`MQTT_EVENT_PUBLISHED`). Como `partitions.csv` inclui a partição `telemetry`, grave o firmware completo com `idf.py flash` para atualizar a tabela de partições.
 
 ### Conexão e tópicos
 
@@ -197,5 +197,5 @@ Ao terminar, volte **Continuous temperature deviation before alert** para o praz
 | Controle e proteção dos atuadores | [TemperatureControl.c](main/TemperatureControl.c), [TemperatureControlLogic.c](main/TemperatureControlLogic.c) |
 | Receita, persistência, transições e validação | [FermentationRecipe.c](main/FermentationRecipe.c), [FermentationRecipeLogic.c](main/FermentationRecipeLogic.c), [FermentationRecipeJson.c](main/FermentationRecipeJson.c) |
 | Relógio, TFT e toque | [RtcClock.c](main/RtcClock.c), [DisplayTest.c](main/DisplayTest.c), [Mar2406Display.c](main/Mar2406Display.c), [Mar2406Touch.c](main/Mar2406Touch.c) |
-| Interfaces de operação | [LocalWebUi.c](main/LocalWebUi.c), [index.html](main/web/index.html), [BrokerMqtt.c](main/BrokerMqtt.c) |
+| Interfaces de operação | [LocalWebUi.c](main/LocalWebUi.c), [index.html](main/web/index.html), [BrokerMqtt.c](main/BrokerMqtt.c), [TelemetryBuffer.c](main/TelemetryBuffer.c), [TelemetryBufferLogic.c](main/TelemetryBufferLogic.c) |
 | Alertas no Telegram | [TelegramAlerts.c](main/TelegramAlerts.c) |

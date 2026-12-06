@@ -5,6 +5,8 @@
 #include "FermentationRecipe.h"
 #include "IspindelReceiver.h"
 #include "LocalTemperature.h"
+#include "RtcClock.h"
+#include "TelemetryBuffer.h"
 #include "TemperatureControl.h"
 #include "WifiStation.h"
 #include "cJSON.h"
@@ -35,15 +37,41 @@
 #define COMMAND_BODY_MAX (RECIPE_JSON_MAX + 256)
 #define COMMAND_MAX_AGE_SECONDS 12
 #define STATE_INTERVAL_MS 3000
+#define WALL_CLOCK_MIN_SECONDS INT64_C(1704067200)
+#define INFLIGHT_TIMEOUT_US INT64_C(10000000)
+#define FLUSH_PACE_US INT64_C(100000)
+#define FLUSH_RETRY_US INT64_C(1000000)
+#define CLOCK_WAIT_US INT64_C(5000000)
+#define CLIENT_RETRY_US INT64_C(5000000)
 
 static const char *TAG = "BROKER_MQTT";
 // Odd generation numbers identify connected sessions. Only the MQTT callback writes.
 static atomic_uint connection;
 static atomic_uint readyConnection;
 static QueueHandle_t receivedCommands;
+static QueueHandle_t publishedEvents;
 static int commandSubscription;
 static char *commandBody;
 static size_t commandLength, commandReceived;
+
+typedef struct {
+    int msgId;
+    unsigned generation;
+} PublishedEvent;
+
+typedef enum {
+    INFLIGHT_NONE = 0,
+    INFLIGHT_LIVE,
+    INFLIGHT_BUFFERED,
+} InFlightKind;
+
+typedef struct {
+    InFlightKind kind;
+    int msgId;
+    unsigned generation;
+    int64_t sentAtUs;
+    TelemetrySample sample;
+} InFlightTelemetry;
 
 static bool encryptedBroker(void) {
     return !strncmp(CONFIG_BEER_MQTT_URI, "mqtts://", 8) ||
@@ -97,20 +125,30 @@ static bool commandStructureSafe(const char *body, size_t length) {
     return !depth && !quoted;
 }
 
-static bool addTimestamp(cJSON *root) {
+static bool currentWallTimeMs(int64_t *wallTimeMs) {
     struct timeval clock;
-    if (gettimeofday(&clock, NULL) != 0 || clock.tv_sec < 1704067200) return true;
+    if (gettimeofday(&clock, NULL) == 0 && clock.tv_sec >= WALL_CLOCK_MIN_SECONDS) {
+        *wallTimeMs = (int64_t)clock.tv_sec * 1000 + clock.tv_usec / 1000;
+        return true;
+    }
+    return rtc_clock_utc_ms(wallTimeMs);
+}
+
+static bool addTimestampMs(cJSON *root, int64_t wallTimeMs) {
+    if (wallTimeMs < WALL_CLOCK_MIN_SECONDS * INT64_C(1000)) return true;
+    const time_t sec = (time_t)(wallTimeMs / 1000);
+    const unsigned ms = (unsigned)(wallTimeMs % 1000);
     struct tm utc;
     char seconds[24], timestamp[32];
-    if (!gmtime_r(&clock.tv_sec, &utc) ||
+    if (!gmtime_r(&sec, &utc) ||
         !strftime(seconds, sizeof(seconds), "%Y-%m-%dT%H:%M:%S", &utc)) return true;
-    snprintf(timestamp, sizeof(timestamp), "%s.%03uZ", seconds, (unsigned)(clock.tv_usec / 1000));
+    snprintf(timestamp, sizeof(timestamp), "%s.%03uZ", seconds, ms);
     return cJSON_AddStringToObject(root, "timestamp", timestamp) != NULL;
 }
 
 // Usa as mesmas caixas postais da tela, sem retirar dados das filas.
-// Nao publica amostras invalidas ou antigas como se fossem atuais.
-static int buildPayload(char *payload, size_t capacity) {
+// Nao registra amostras invalidas ou antigas como se fossem atuais.
+static bool captureSample(TelemetrySample *sample, uint32_t bootId) {
     LocalTemperature local = {0};
     IspindelReading remote = {0};
     TemperatureControlStatus control = {0};
@@ -130,59 +168,139 @@ static int buildPayload(char *payload, size_t capacity) {
         nowUs - control.updatedAtUs <= INT64_C(2000000);
     const bool recipeOk = haveRecipe && nowUs >= recipe.updatedAtUs &&
         nowUs - recipe.updatedAtUs <= INT64_C(2500000);
-    if (!localOk && !remoteOk && !controlOk && !recipeOk) return 0;
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return -1;
-    if (!addTimestamp(root)) goto failure;
-    int fields = 0;
+    if (!localOk && !remoteOk && !controlOk && !recipeOk) return false;
+
+    *sample = (TelemetrySample){
+        .sampledAtUs = nowUs,
+        .bootId = bootId,
+    };
+    (void)currentWallTimeMs(&sample->wallTimeMs);
     if (localOk) {
-        if (!cJSON_AddNumberToObject(root, "temperatura-local", round(local.temperatureC * 1000.0) / 1000.0)) goto failure;
-        ++fields;
+        sample->flags |= TELEMETRY_FLAG_LOCAL;
+        sample->localTempC = local.temperatureC;
     }
     if (remoteOk) {
-        const char *unit = p->header.gravityUnit == BREW_UNIT_SG ? "sg" :
-            p->header.gravityUnit == BREW_UNIT_PLATO ? "plato" : "unknown";
-        char sensorId[16];
-        snprintf(sensorId, sizeof(sensorId), "%06" PRIX32, p->header.sensorId);
-        cJSON *gravity = cJSON_AddObjectToObject(root, "densidade");
-        cJSON *context = gravity ? cJSON_AddObjectToObject(gravity, "context") : NULL;
-        if (!context || !cJSON_AddNumberToObject(gravity, "value", round(p->gravity * 1000000.0) / 1000000.0) ||
-            !cJSON_AddStringToObject(context, "unit", unit) || !cJSON_AddStringToObject(context, "sensor_id", sensorId) ||
-            !cJSON_AddNumberToObject(root, "temperatura-ispindel", round(p->temperatureC * 1000.0) / 1000.0) ||
-            !cJSON_AddNumberToObject(root, "inclinacao", round(p->tiltDegrees * 1000.0) / 1000.0) ||
-            !cJSON_AddNumberToObject(root, "bateria", round(p->batteryV * 1000.0) / 1000.0)) goto failure;
-        fields += 4;
+        sample->flags |= TELEMETRY_FLAG_REMOTE;
+        sample->gravity = p->gravity;
+        sample->remoteTempC = p->temperatureC;
+        sample->tiltDegrees = p->tiltDegrees;
+        sample->batteryV = p->batteryV;
+        sample->sensorId = p->header.sensorId;
+        sample->gravityUnit = p->header.gravityUnit;
     }
     if (controlOk) {
-        cJSON *state = cJSON_AddObjectToObject(root, "estado-controle");
-        cJSON *context = state ? cJSON_AddObjectToObject(state, "context") : NULL;
-        if (!context || !cJSON_AddNumberToObject(root, "temperatura-alvo", control.targetC) ||
-            !cJSON_AddNumberToObject(state, "value", control.state) ||
-            !cJSON_AddStringToObject(context, "estado", temperature_control_state_name(control.state)) ||
-            !cJSON_AddBoolToObject(context, "habilitado", control.enabled) ||
-            !cJSON_AddBoolToObject(context, "sensor_valido", control.sensorValid) ||
-            !cJSON_AddBoolToObject(context, "aquecedor", control.heaterOn) ||
-            !cJSON_AddBoolToObject(context, "refrigerador", control.coolerOn) ||
-            !cJSON_AddNumberToObject(context, "espera_s", control.waitSeconds)) goto failure;
-        fields += 2;
+        sample->flags |= TELEMETRY_FLAG_CONTROL;
+        sample->targetC = control.targetC;
+        sample->waitSeconds = control.waitSeconds;
+        sample->controlState = (uint8_t)control.state;
+        if (control.enabled) sample->controlFlags |= TELEMETRY_CTRL_ENABLED;
+        if (control.sensorValid) sample->controlFlags |= TELEMETRY_CTRL_SENSOR_VALID;
+        if (control.heaterOn) sample->controlFlags |= TELEMETRY_CTRL_HEATER_ON;
+        if (control.coolerOn) sample->controlFlags |= TELEMETRY_CTRL_COOLER_ON;
     }
     if (recipeOk) {
+        sample->flags |= TELEMETRY_FLAG_RECIPE;
+        sample->recipeState = (uint8_t)recipe.state;
+        sample->recipeStepIndex = recipe.stepIndex;
+        sample->recipeStepCount = recipe.stepCount;
+        sample->recipeReason = (uint8_t)recipe.reason;
+        sample->recipeLastError = (int32_t)recipe.lastError;
+        sample->elapsedDays = recipe.elapsedDays;
+        sample->maximumDays = recipe.maximumDays;
+        sample->gravityLimit = recipe.gravityLimit;
+        if (recipe.gravityAvailable) sample->recipeFlags |= TELEMETRY_RECIPE_GRAVITY_AVAILABLE;
+        if (recipe.storageOk) sample->recipeFlags |= TELEMETRY_RECIPE_STORAGE_OK;
+        if (recipe.hasGravityLimit) sample->recipeFlags |= TELEMETRY_RECIPE_HAS_GRAVITY_LIMIT;
+        memcpy(sample->recipeName, recipe.recipeName, sizeof(sample->recipeName));
+        memcpy(sample->stepName, recipe.stepName, sizeof(sample->stepName));
+        sample->recipeName[RECIPE_NAME_SIZE - 1] = '\0';
+        sample->stepName[RECIPE_NAME_SIZE - 1] = '\0';
+    }
+    return true;
+}
+
+static int formatSamplePayload(const TelemetrySample *sample, uint32_t currentBootId,
+                               char *payload, size_t capacity) {
+    if (!sample || !sample->flags) return 0;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return -1;
+
+    int64_t wallTimeMs = sample->wallTimeMs;
+    if (wallTimeMs < WALL_CLOCK_MIN_SECONDS * INT64_C(1000) &&
+        sample->bootId == currentBootId) {
+        int64_t nowWallMs = 0;
+        const int64_t nowUs = esp_timer_get_time();
+        if (currentWallTimeMs(&nowWallMs) && nowUs >= sample->sampledAtUs) {
+            const int64_t ageMs = (nowUs - sample->sampledAtUs) / 1000;
+            if (nowWallMs - ageMs >= WALL_CLOCK_MIN_SECONDS * INT64_C(1000)) {
+                wallTimeMs = nowWallMs - ageMs;
+            }
+        }
+    }
+    if (!addTimestampMs(root, wallTimeMs)) goto failure;
+
+    int fields = 0;
+    if ((sample->flags & TELEMETRY_FLAG_LOCAL) && isfinite(sample->localTempC)) {
+        if (!cJSON_AddNumberToObject(root, "temperatura-local", round(sample->localTempC * 1000.0) / 1000.0))
+            goto failure;
+        ++fields;
+    }
+    if ((sample->flags & TELEMETRY_FLAG_REMOTE) &&
+        isfinite(sample->gravity) && isfinite(sample->remoteTempC) &&
+        isfinite(sample->tiltDegrees) && isfinite(sample->batteryV)) {
+        const char *unit = sample->gravityUnit == BREW_UNIT_SG ? "sg" :
+            sample->gravityUnit == BREW_UNIT_PLATO ? "plato" : "unknown";
+        char sensorId[16];
+        snprintf(sensorId, sizeof(sensorId), "%06" PRIX32, sample->sensorId);
+        cJSON *gravity = cJSON_AddObjectToObject(root, "densidade");
+        cJSON *context = gravity ? cJSON_AddObjectToObject(gravity, "context") : NULL;
+        if (!context || !cJSON_AddNumberToObject(gravity, "value", round(sample->gravity * 1000000.0) / 1000000.0) ||
+            !cJSON_AddStringToObject(context, "unit", unit) || !cJSON_AddStringToObject(context, "sensor_id", sensorId) ||
+            !cJSON_AddNumberToObject(root, "temperatura-ispindel", round(sample->remoteTempC * 1000.0) / 1000.0) ||
+            !cJSON_AddNumberToObject(root, "inclinacao", round(sample->tiltDegrees * 1000.0) / 1000.0) ||
+            !cJSON_AddNumberToObject(root, "bateria", round(sample->batteryV * 1000.0) / 1000.0)) goto failure;
+        fields += 4;
+    }
+    if ((sample->flags & TELEMETRY_FLAG_CONTROL) && isfinite(sample->targetC)) {
+        const TemperatureControlState controlState = (TemperatureControlState)sample->controlState;
+        cJSON *state = cJSON_AddObjectToObject(root, "estado-controle");
+        cJSON *context = state ? cJSON_AddObjectToObject(state, "context") : NULL;
+        if (!context || !cJSON_AddNumberToObject(root, "temperatura-alvo", sample->targetC) ||
+            !cJSON_AddNumberToObject(state, "value", sample->controlState) ||
+            !cJSON_AddStringToObject(context, "estado", temperature_control_state_name(controlState)) ||
+            !cJSON_AddBoolToObject(context, "habilitado", (sample->controlFlags & TELEMETRY_CTRL_ENABLED) != 0) ||
+            !cJSON_AddBoolToObject(context, "sensor_valido", (sample->controlFlags & TELEMETRY_CTRL_SENSOR_VALID) != 0) ||
+            !cJSON_AddBoolToObject(context, "aquecedor", (sample->controlFlags & TELEMETRY_CTRL_HEATER_ON) != 0) ||
+            !cJSON_AddBoolToObject(context, "refrigerador", (sample->controlFlags & TELEMETRY_CTRL_COOLER_ON) != 0) ||
+            !cJSON_AddNumberToObject(context, "espera_s", sample->waitSeconds)) goto failure;
+        fields += 2;
+    }
+    if ((sample->flags & TELEMETRY_FLAG_RECIPE) &&
+        isfinite(sample->elapsedDays) && isfinite(sample->maximumDays)) {
         cJSON *stage = cJSON_AddObjectToObject(root, "etapa-fermentacao");
         cJSON *context = stage ? cJSON_AddObjectToObject(stage, "context") : NULL;
-        const unsigned index = recipe.state == RECIPE_IDLE || !recipe.stepCount ? 0 : recipe.stepIndex + 1;
+        const unsigned index = sample->recipeState == RECIPE_IDLE || !sample->recipeStepCount
+            ? 0 : sample->recipeStepIndex + 1U;
         if (!context || !cJSON_AddNumberToObject(stage, "value", index) ||
-            !cJSON_AddNumberToObject(context, "estado", recipe.state) ||
-            !cJSON_AddStringToObject(context, "receita", recipe.recipeName) ||
-            !cJSON_AddStringToObject(context, "etapa", recipe.stepName) ||
-            !cJSON_AddNumberToObject(context, "total_etapas", recipe.stepCount) ||
-            !cJSON_AddNumberToObject(context, "motivo", recipe.reason) ||
-            !cJSON_AddBoolToObject(context, "densidade_disponivel", recipe.gravityAvailable) ||
-            !cJSON_AddBoolToObject(context, "armazenamento_ok", recipe.storageOk) ||
-            !cJSON_AddNumberToObject(context, "erro", recipe.lastError) ||
-            !cJSON_AddNumberToObject(root, "dias-etapa", round(recipe.elapsedDays * 100000.0) / 100000.0) ||
-            !cJSON_AddNumberToObject(root, "dias-max-etapa", recipe.maximumDays)) goto failure;
-        if (recipe.hasGravityLimit && !cJSON_AddNumberToObject(context, "densidade_limite", recipe.gravityLimit)) goto failure;
+            !cJSON_AddNumberToObject(context, "estado", sample->recipeState) ||
+            !cJSON_AddStringToObject(context, "receita", sample->recipeName) ||
+            !cJSON_AddStringToObject(context, "etapa", sample->stepName) ||
+            !cJSON_AddNumberToObject(context, "total_etapas", sample->recipeStepCount) ||
+            !cJSON_AddNumberToObject(context, "motivo", sample->recipeReason) ||
+            !cJSON_AddBoolToObject(context, "densidade_disponivel",
+                                   (sample->recipeFlags & TELEMETRY_RECIPE_GRAVITY_AVAILABLE) != 0) ||
+            !cJSON_AddBoolToObject(context, "armazenamento_ok",
+                                   (sample->recipeFlags & TELEMETRY_RECIPE_STORAGE_OK) != 0) ||
+            !cJSON_AddNumberToObject(context, "erro", sample->recipeLastError) ||
+            !cJSON_AddNumberToObject(root, "dias-etapa", round(sample->elapsedDays * 100000.0) / 100000.0) ||
+            !cJSON_AddNumberToObject(root, "dias-max-etapa", sample->maximumDays)) goto failure;
+        if ((sample->recipeFlags & TELEMETRY_RECIPE_HAS_GRAVITY_LIMIT) && isfinite(sample->gravityLimit) &&
+            !cJSON_AddNumberToObject(context, "densidade_limite", sample->gravityLimit)) goto failure;
         fields += 3;
+    }
+    if (fields <= 0) {
+        cJSON_Delete(root);
+        return 0;
     }
     // Escrita limitada: inclui terminador e rejeita payload truncado.
     char *json = cJSON_PrintUnformatted(root);
@@ -251,6 +369,12 @@ static void onMqttEvent(void *arg, esp_event_base_t base, int32_t id, void *data
             break;
         case MQTT_EVENT_DATA:
             receiveCommand(event);
+            break;
+        case MQTT_EVENT_PUBLISHED:
+            if (publishedEvents) {
+                const PublishedEvent published = {event->msg_id, atomic_load(&connection)};
+                (void)xQueueSend(publishedEvents, &published, 0);
+            }
             break;
         case MQTT_EVENT_DISCONNECTED:
             atomic_store(&connection, atomic_load(&connection) & ~1U);
@@ -454,8 +578,33 @@ static bool validLabel(const char *label) {
     return true;
 }
 
+static void storeSampleLocally(const TelemetrySample *sample, uint32_t *overwrittenLogged,
+                               bool *offlineNoticeLogged) {
+    if (!telemetry_storage_ready()) return;
+    if (!telemetry_storage_push(sample)) {
+        ESP_LOGW(TAG, "Falha ao gravar telemetria no buffer local");
+        return;
+    }
+    const uint32_t count = telemetry_storage_count();
+    if (!*offlineNoticeLogged) {
+        ESP_LOGI(TAG, "Sem conexao MQTT ativa: gravando telemetria no buffer local (%" PRIu32 " pendente(s))",
+                 count);
+        *offlineNoticeLogged = true;
+    }
+    const uint32_t overwritten = telemetry_storage_overwritten();
+    if (overwritten != *overwrittenLogged) {
+        ESP_LOGW(TAG, "Buffer local cheio: %" PRIu32 " amostra(s) mais antiga(s) sobrescrita(s)",
+                 overwritten - *overwrittenLogged);
+        *overwrittenLogged = overwritten;
+    }
+}
+
 static void brokerTask(void *context) {
     (void)context;
+    (void)telemetry_storage_init();
+    uint32_t bootId = esp_random();
+    if (!bootId) bootId = 1;
+
     uint8_t mac[6];
     if (esp_wifi_get_mac(WIFI_IF_STA, mac) != ESP_OK) {
         ESP_LOGE(TAG, "Falha ao obter MAC para o cliente MQTT");
@@ -482,38 +631,100 @@ static void brokerTask(void *context) {
         .task.stack_size = 6144,
         .outbox.limit = 16384,
     };
-    while (!wifi_station_is_connected()) vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&config);
-    if (!client || esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, onMqttEvent, NULL) != ESP_OK ||
-        esp_mqtt_client_start(client) != ESP_OK) {
-        if (client) esp_mqtt_client_destroy(client);
-        ESP_LOGE(TAG, "Falha ao iniciar cliente MQTT");
-        vTaskDelete(NULL);
-        return;
-    }
 
+    static char payload[2048];
+    esp_mqtt_client_handle_t client = NULL;
+    int64_t lastClientAttemptUs = 0;
+    bool attemptedClient = false;
     char session[33] = "";
     PendingCommand pending = {0};
     FermentationRecipeResult result = {0};
+    InFlightTelemetry inFlight = {0};
     unsigned generation = 0;
-    TickType_t lastState = 0, lastTelemetry = 0;
+    TickType_t lastState = 0;
+    int64_t lastTelemetryUs = 0;
+    int64_t connectedAtUs = 0;
+    int64_t nextFlushAtUs = 0;
+    uint32_t overwrittenLogged = telemetry_storage_overwritten();
+    bool offlineNoticeLogged = false;
     bool publishSoon = true, telemetrySoon = true;
-    const TickType_t interval = pdMS_TO_TICKS(CONFIG_BEER_MQTT_INTERVAL_SECONDS * 1000UL);
+    const int64_t intervalUs = (int64_t)CONFIG_BEER_MQTT_INTERVAL_SECONDS * 1000000;
+
     for (;;) {
-        const unsigned current = atomic_load(&connection);
-        if (current != generation) {
-            generation = current;
-            uint8_t random[16];
-            esp_fill_random(random, sizeof(random));
-            for (size_t i = 0; i < sizeof(random); ++i) snprintf(session + 2 * i, 3, "%02x", random[i]);
-            publishSoon = telemetrySoon = true;
+        const int64_t loopNowUs = esp_timer_get_time();
+        if (!client && wifi_station_is_connected() &&
+            (!attemptedClient || loopNowUs - lastClientAttemptUs >= CLIENT_RETRY_US)) {
+            attemptedClient = true;
+            lastClientAttemptUs = loopNowUs;
+            client = esp_mqtt_client_init(&config);
+            if (!client ||
+                esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, onMqttEvent, NULL) != ESP_OK ||
+                esp_mqtt_client_start(client) != ESP_OK) {
+                if (client) {
+                    esp_mqtt_client_destroy(client);
+                    client = NULL;
+                }
+                ESP_LOGW(TAG, "Falha ao iniciar cliente MQTT; nova tentativa em 5 s");
+            }
         }
+
+        const bool activeTransfer = client != NULL && (generation & 1) &&
+            (inFlight.kind != INFLIGHT_NONE || telemetry_storage_count() > 0);
         IncomingCommand command;
-        if (xQueueReceive(receivedCommands, &command, pdMS_TO_TICKS(200)) == pdTRUE) {
-            if (command.connection == generation && atomic_load(&readyConnection) == generation)
+        if (xQueueReceive(receivedCommands, &command, pdMS_TO_TICKS(activeTransfer ? 50 : 200)) == pdTRUE) {
+            if (client && command.connection == generation && atomic_load(&readyConnection) == generation)
                 dispatchCommand(client, &command, session, &pending);
             free(command.body);
         }
+
+        // Processa confirmacoes QoS 1 recebidas antes de tratar eventual desconexao posterior.
+        PublishedEvent pub;
+        while (xQueueReceive(publishedEvents, &pub, 0) == pdTRUE) {
+            if (inFlight.kind != INFLIGHT_NONE &&
+                pub.generation == inFlight.generation &&
+                pub.msgId == inFlight.msgId) {
+                if (inFlight.kind == INFLIGHT_BUFFERED) {
+                    const int64_t ackNowUs = esp_timer_get_time();
+                    if (!telemetry_storage_ack()) {
+                        ESP_LOGW(TAG, "Falha ao confirmar remocao no buffer local");
+                        nextFlushAtUs = ackNowUs + FLUSH_RETRY_US;
+                    } else {
+                        const uint32_t remaining = telemetry_storage_count();
+                        if (remaining == 0) {
+                            offlineNoticeLogged = false;
+                            ESP_LOGI(TAG, "Buffer local sincronizado com sucesso");
+                        }
+                        nextFlushAtUs = ackNowUs + FLUSH_PACE_US;
+                    }
+                }
+                inFlight.kind = INFLIGHT_NONE;
+            }
+        }
+
+        const unsigned current = atomic_load(&connection);
+        if (current != generation) {
+            generation = current;
+            if (inFlight.kind == INFLIGHT_LIVE) {
+                storeSampleLocally(&inFlight.sample, &overwrittenLogged, &offlineNoticeLogged);
+            }
+            inFlight.kind = INFLIGHT_NONE;
+            if (generation & 1) {
+                uint8_t random[16];
+                esp_fill_random(random, sizeof(random));
+                for (size_t i = 0; i < sizeof(random); ++i) snprintf(session + 2 * i, 3, "%02x", random[i]);
+                connectedAtUs = esp_timer_get_time();
+                nextFlushAtUs = connectedAtUs;
+                publishSoon = true;
+                const uint32_t pendingBuffered = telemetry_storage_count();
+                if (pendingBuffered == 0) {
+                    telemetrySoon = true;
+                } else {
+                    ESP_LOGI(TAG, "Conexao MQTT ativa: enviando %" PRIu32 " amostra(s) do buffer local",
+                             pendingBuffered);
+                }
+            }
+        }
+
         if (pending.ticket) {
             FermentationRecipeResult received;
             if (fermentation_recipe_remote_result(&received) && received.ticket == pending.ticket)
@@ -523,7 +734,7 @@ static void brokerTask(void *context) {
             const bool outputsOff = temperature_control_latest(&control) && !control.enabled &&
                 !control.heaterOn && !control.coolerOn;
             if (result.ticket && (result.error != ESP_OK || !pending.cancel || outputsOff)) {
-                if (atomic_load(&connection) & 1)
+                if (client && (atomic_load(&connection) & 1))
                     publishResult(client, pending.id, result.error, result.storageOk, "invalid_recipe");
                 pending.ticket = result.ticket = 0;
                 publishSoon = telemetrySoon = true;
@@ -532,7 +743,56 @@ static void brokerTask(void *context) {
                 publishSoon = telemetrySoon = true;
             }
         }
-        if (!(generation & 1) || atomic_load(&connection) != generation) continue;
+
+        const int64_t nowUs = esp_timer_get_time();
+        if (inFlight.kind != INFLIGHT_NONE && nowUs - inFlight.sentAtUs >= INFLIGHT_TIMEOUT_US) {
+            ESP_LOGW(TAG, "Tempo esgotado aguardando confirmacao MQTT da telemetria");
+            if (inFlight.kind == INFLIGHT_LIVE) {
+                storeSampleLocally(&inFlight.sample, &overwrittenLogged, &offlineNoticeLogged);
+            }
+            inFlight.kind = INFLIGHT_NONE;
+            nextFlushAtUs = nowUs + FLUSH_RETRY_US;
+        }
+
+        const bool online = client != NULL && (generation & 1) && atomic_load(&connection) == generation;
+        if (telemetrySoon || nowUs - lastTelemetryUs >= intervalUs) {
+            TelemetrySample sample = {0};
+            if (captureSample(&sample, bootId)) {
+                const bool canSendDirectly = online &&
+                    telemetry_storage_count() == 0 &&
+                    inFlight.kind == INFLIGHT_NONE;
+                if (canSendDirectly) {
+                    const int fields = formatSamplePayload(&sample, bootId, payload, sizeof(payload));
+                    const int msgId = fields > 0
+                        ? esp_mqtt_client_enqueue(client, TELEMETRY_TOPIC, payload, 0, 1, 0, false) : -1;
+                    if (msgId > 0) {
+                        inFlight = (InFlightTelemetry){
+                            .kind = INFLIGHT_LIVE,
+                            .msgId = msgId,
+                            .generation = generation,
+                            .sentAtUs = nowUs,
+                            .sample = sample,
+                        };
+                    } else if (fields > 0) {
+                        ESP_LOGW(TAG, "Falha ao enfileirar telemetria; salvando no buffer local");
+                        storeSampleLocally(&sample, &overwrittenLogged, &offlineNoticeLogged);
+                    }
+                } else {
+                    if (inFlight.kind == INFLIGHT_LIVE) {
+                        storeSampleLocally(&inFlight.sample, &overwrittenLogged, &offlineNoticeLogged);
+                        inFlight.kind = INFLIGHT_NONE;
+                    }
+                    storeSampleLocally(&sample, &overwrittenLogged, &offlineNoticeLogged);
+                }
+                lastTelemetryUs = nowUs;
+                telemetrySoon = false;
+            } else if (!telemetrySoon) {
+                lastTelemetryUs = nowUs;
+            }
+        }
+
+        if (!online) continue;
+
         const TickType_t now = xTaskGetTickCount();
         if (atomic_load(&readyConnection) == generation &&
             (publishSoon || now - lastState >= pdMS_TO_TICKS(STATE_INTERVAL_MS))) {
@@ -540,13 +800,43 @@ static void brokerTask(void *context) {
             lastState = now;
             publishSoon = false;
         }
-        if (telemetrySoon || now - lastTelemetry >= interval) {
-            char payload[2048];
-            if (buildPayload(payload, sizeof(payload)) > 0 &&
-                esp_mqtt_client_enqueue(client, TELEMETRY_TOPIC, payload, 0, 1, 0, false) < 0)
-                ESP_LOGW(TAG, "Falha ao enfileirar telemetria");
-            lastTelemetry = now;
-            telemetrySoon = false;
+
+        if (inFlight.kind == INFLIGHT_NONE &&
+            telemetry_storage_count() > 0 &&
+            nowUs >= nextFlushAtUs) {
+            TelemetrySample buffered = {0};
+            if (!telemetry_storage_peek(&buffered)) {
+                ESP_LOGW(TAG, "Falha ao ler amostra pendente do buffer local");
+                nextFlushAtUs = nowUs + FLUSH_RETRY_US;
+            } else {
+                int64_t wallNowMs = 0;
+                const bool waitingForClock =
+                    buffered.wallTimeMs < WALL_CLOCK_MIN_SECONDS * INT64_C(1000) &&
+                    buffered.bootId == bootId &&
+                    !currentWallTimeMs(&wallNowMs) &&
+                    nowUs - connectedAtUs < CLOCK_WAIT_US;
+                if (!waitingForClock) {
+                    const int fields = formatSamplePayload(&buffered, bootId, payload, sizeof(payload));
+                    if (fields <= 0) {
+                        (void)telemetry_storage_ack();
+                        nextFlushAtUs = nowUs + FLUSH_PACE_US;
+                    } else {
+                        const int msgId = esp_mqtt_client_enqueue(
+                            client, TELEMETRY_TOPIC, payload, 0, 1, 0, false);
+                        if (msgId > 0) {
+                            inFlight = (InFlightTelemetry){
+                                .kind = INFLIGHT_BUFFERED,
+                                .msgId = msgId,
+                                .generation = generation,
+                                .sentAtUs = nowUs,
+                            };
+                        } else {
+                            ESP_LOGW(TAG, "Falha ao enfileirar amostra do buffer; nova tentativa em 1 s");
+                            nextFlushAtUs = nowUs + FLUSH_RETRY_US;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -563,8 +853,11 @@ void broker_mqtt_start(void) {
         return;
     }
     receivedCommands = xQueueCreate(1, sizeof(IncomingCommand));
-    if (!receivedCommands || xTaskCreate(brokerTask, "broker_mqtt", 8192, NULL, 1, NULL) != pdPASS) {
+    publishedEvents = xQueueCreate(8, sizeof(PublishedEvent));
+    if (!receivedCommands || !publishedEvents ||
+        xTaskCreate(brokerTask, "broker_mqtt", 8192, NULL, 1, NULL) != pdPASS) {
         if (receivedCommands) vQueueDelete(receivedCommands);
+        if (publishedEvents) vQueueDelete(publishedEvents);
         ESP_LOGE(TAG, "Falha ao criar tarefa MQTT");
     }
 #endif

@@ -274,3 +274,30 @@ bool rtc_clock_timestamp(char *buffer, size_t size) {
         t->year, t->month, t->day, t->hour, t->minute, t->second);
     return written >= 0 && (size_t)(written) < size;
 }
+
+static int64_t daysFromCivil(int year, unsigned month, unsigned day) {
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = (unsigned)(year - era * 400);
+    const unsigned doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+bool rtc_clock_utc_ms(int64_t *utcMs) {
+    if (!utcMs) return false;
+    Sample sample = {0};
+    if (!samples || xQueuePeek(samples, &sample, 0) != pdTRUE || !sample.valid ||
+        xTaskGetTickCount() - sample.sampledAt > pdMS_TO_TICKS(2500) ||
+        !valid(&sample.time)) {
+        return false;
+    }
+    const DateTime *t = &sample.time;
+    const int64_t days = daysFromCivil(t->year, (unsigned)t->month, (unsigned)t->day);
+    const int64_t utcSeconds = days * INT64_C(86400) +
+        (int64_t)t->hour * 3600 + (int64_t)t->minute * 60 + t->second +
+        RTC_LOCAL_TO_UTC_SECONDS;
+    if (utcSeconds < INT64_C(1704067200)) return false;
+    *utcMs = utcSeconds * 1000;
+    return true;
+}
