@@ -15,5 +15,6 @@
 #define RTC_SYNC_FROM_NTP true
 #define RTC_NTP_SERVER "pool.ntp.org"
 #define RTC_TIMEZONE "BRT3"
+#define RTC_LOCAL_TO_UTC_SECONDS (3 * 3600)
 
 #endif
