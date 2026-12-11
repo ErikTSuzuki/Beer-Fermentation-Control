@@ -11,6 +11,7 @@
 #include "DisplayTest.h"
 #include "RtcClock.h"
 #include "TemperatureControl.h"
+#include "SystemTimings.h"
 #include "FermentationRecipe.h"
 #include "CaptivePortal.h"
 #include "BrokerMqtt.h"
@@ -22,6 +23,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(temperature_control_initialize());
     // Nao apaga automaticamente configuracoes existentes.
     ESP_ERROR_CHECK(nvs_flash_init());
+    system_timings_load();
     temperature_control_load_hysteresis();
 
     // Inicia os servicos Wi-Fi sem esperar conexao ao roteador ou a nuvem.

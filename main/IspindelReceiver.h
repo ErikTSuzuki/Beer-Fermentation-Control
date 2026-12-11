@@ -2,6 +2,7 @@
 #define ISPINDEL_RECEIVER_H
 
 #include "BrewProtocol.h"
+#include "SystemTimings.h"
 #include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
 
@@ -16,9 +17,11 @@ typedef struct {
 
 // Mesmo prazo para tela, interface, receita e nuvem; nao depende de ticks de 32 bits.
 static inline bool ispindel_reading_is_current(const IspindelReading *reading, int64_t nowUs) {
+    SystemTimings timings;
+    system_timings_get(&timings);
     return reading && !reading->receiveFailed && reading->receivedAtUs >= 0 &&
         nowUs >= reading->receivedAtUs && nowUs - reading->receivedAtUs <
-            (int64_t)CONFIG_BEER_ISPINDEL_STALE_SECONDS * 1000000;
+            (int64_t)timings.ispindelStaleS * 1000000;
 }
 
 // Inicializar uma vez; start requer SoftAP e caixa postal ja inicializados.

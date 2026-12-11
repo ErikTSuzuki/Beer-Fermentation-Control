@@ -1,13 +1,13 @@
 #include "TelemetryLogger.h"
 #include "LocalTemperature.h"
 #include "RtcClock.h"
+#include "SystemTimings.h"
 
 #include <inttypes.h>
 #include "freertos/task.h"
 #include "esp_log.h"
 
 static const char *TAG = "ISPINDEL";
-static const uint32_t LOCAL_SAMPLE_MAX_AGE_MS = 5000;
 
 static void printTemperatureComparison(float ispindelC, const char *timestamp) {
     LocalTemperature sample = {0};
@@ -17,8 +17,10 @@ static void printTemperatureComparison(float ispindelC, const char *timestamp) {
         return;
     }
 
+    SystemTimings timings;
+    system_timings_get(&timings);
     TickType_t age = xTaskGetTickCount() - sample.sampledAt;
-    if (age > pdMS_TO_TICKS(LOCAL_SAMPLE_MAX_AGE_MS)) {
+    if (age > pdMS_TO_TICKS(timings.dsFailsafeMs)) {
         ESP_LOGW(TAG, "%s | iSpindel=%.2f C | DS18B20 local=leitura desatualizada",
                  timestamp, (double)(ispindelC));
         return;

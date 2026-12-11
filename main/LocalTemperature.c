@@ -1,5 +1,6 @@
 #include "LocalTemperature.h"
 #include "RtcClock.h"
+#include "SystemTimings.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -14,7 +15,6 @@
 
 // DS18B20 alimentado por 3,3 V: DQ no GPIO13 e pull-up externo de 4,7 kohm.
 static const int DS18B20_GPIO = 13;
-static const uint32_t LOCAL_SAMPLE_PERIOD_MS = 2000;
 static const char *LOCAL_TAG = "DS18B20_LOCAL";
 
 // Caixa postal com a amostra mais recente; acesso seguro entre as tarefas.
@@ -101,7 +101,11 @@ static void localTemperatureTask(void *context) {
                 sensor = NULL;
             }
         }
-        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(LOCAL_SAMPLE_PERIOD_MS));
+        SystemTimings timings;
+        system_timings_get(&timings);
+        const TickType_t periodTicks = pdMS_TO_TICKS(timings.dsSampleMs);
+        if (xTaskGetTickCount() - lastWake >= periodTicks) lastWake = xTaskGetTickCount();
+        vTaskDelayUntil(&lastWake, periodTicks);
     }
 }
 

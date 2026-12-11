@@ -6,9 +6,11 @@
 #include "IspindelReceiver.h"
 #include "LocalTemperature.h"
 #include "RtcClock.h"
+#include "SystemTimings.h"
 #include "TemperatureControl.h"
 #include "WifiStation.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "esp_log.h"
@@ -146,22 +148,38 @@ static bool currentStatus(int64_t updatedAtUs, int64_t maximumAgeUs) {
 }
 
 static void readTemperature(TelemetryView *view) {
+    SystemTimings timings;
+    system_timings_get(&timings);
+    const int64_t nowUs = esp_timer_get_time();
     LocalTemperature sample;
     const bool localOk = local_temperature_latest(&sample) && sample.valid &&
-        xTaskGetTickCount() - sample.sampledAt <= pdMS_TO_TICKS(5000);
+        sample.sampledAtUs >= 0 && nowUs >= sample.sampledAtUs &&
+        nowUs - sample.sampledAtUs <= (int64_t)timings.dsFailsafeMs * 1000;
     view->unit = "°C";
     if (localOk) {
         snprintf(view->number, sizeof(view->number), "%.2f", (double)sample.temperatureC);
     }
 
     TemperatureControlStatus control;
-    if (!temperature_control_latest(&control) || !currentStatus(control.updatedAtUs, 2000000)) {
+    int64_t controlMaxAge = (int64_t)timings.controlPeriodMs * 4000;
+    if (controlMaxAge < 2000000) controlMaxAge = 2000000;
+    if (!temperature_control_latest(&control) || !currentStatus(control.updatedAtUs, controlMaxAge)) {
         view->status = "Controle sem sinal";
         view->statusColor = RED;
         return;
     }
+    if (!localOk && control.sensorValid && control.sensorSource == TEMP_SOURCE_ISPINDEL &&
+        isfinite(control.measuredC)) {
+        snprintf(view->number, sizeof(view->number), "%.2f", (double)control.measuredC);
+    }
     if (control.enabled) {
-        snprintf(view->detail, sizeof(view->detail), "Alvo %.1f °C", (double)control.targetC);
+        if (control.sensorSource == TEMP_SOURCE_ISPINDEL) {
+            snprintf(view->detail, sizeof(view->detail), "Alvo %.1f °C (iSp)", (double)control.targetC);
+        } else {
+            snprintf(view->detail, sizeof(view->detail), "Alvo %.1f °C", (double)control.targetC);
+        }
+    } else if (control.sensorSource == TEMP_SOURCE_ISPINDEL) {
+        snprintf(view->detail, sizeof(view->detail), "Fallback iSpindel");
     }
     if (control.waitSeconds) {
         const size_t end = strlen(view->detail);
@@ -187,8 +205,12 @@ static void readTemperature(TelemetryView *view) {
 }
 
 static void readRecipe(TelemetryView *view) {
+    SystemTimings timings;
+    system_timings_get(&timings);
+    int64_t recipeMaxAge = (int64_t)timings.recipePeriodMs * 3000;
+    if (recipeMaxAge < 2500000) recipeMaxAge = 2500000;
     FermentationRecipeStatus recipe;
-    if (!fermentation_recipe_latest(&recipe) || !currentStatus(recipe.updatedAtUs, 2500000)) {
+    if (!fermentation_recipe_latest(&recipe) || !currentStatus(recipe.updatedAtUs, recipeMaxAge)) {
         view->status = "Sem resposta";
         view->statusColor = RED;
     } else if (!recipe.storageOk || recipe.state == RECIPE_FAULT) {
@@ -198,8 +220,9 @@ static void readRecipe(TelemetryView *view) {
         snprintf(view->number, sizeof(view->number), "%u / %u",
                  (unsigned)recipe.stepIndex + 1, (unsigned)recipe.stepCount);
         if (recipe.state == RECIPE_COMPLETED) {
-            view->status = "Finalizada";
-            view->statusColor = GREEN;
+            view->status = recipe.reason == RECIPE_REASON_SENSOR_FAILSAFE
+                ? "Encerrada (sensores)" : "Finalizada";
+            view->statusColor = recipe.reason == RECIPE_REASON_SENSOR_FAILSAFE ? RED : GREEN;
         } else {
             snprintf(view->detail, sizeof(view->detail), "%.1f / %.1f dias",
                      recipe.elapsedDays, recipe.maximumDays);

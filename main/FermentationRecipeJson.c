@@ -54,7 +54,9 @@ bool fermentation_recipe_parse(const char *json, size_t length, FermentationReci
     free(terminated);
     static const char *const rootFields[] = {
         "version", "name", "gravity_unit", "gravity_confirm_samples", "on_complete", "steps"};
-    static const char *const stepFields[] = {"name", "target_c", "max_days", "gravity_limit"};
+    static const char *const stepFields[] = {
+        "name", "target_c", "max_days", "gravity_limit",
+        "use_time", "use_gravity", "use_temperature", "condition_mode"};
     FermentationRecipe result = {.confirmationSamples = 3};
     bool valid = fieldsValid(root, rootFields, sizeof(rootFields) / sizeof(rootFields[0]));
     const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
@@ -83,20 +85,43 @@ bool fermentation_recipe_parse(const char *json, size_t length, FermentationReci
         const cJSON *target = cJSON_GetObjectItemCaseSensitive(item, "target_c");
         const cJSON *days = cJSON_GetObjectItemCaseSensitive(item, "max_days");
         const cJSON *gravity = cJSON_GetObjectItemCaseSensitive(item, "gravity_limit");
+        const cJSON *useTime = cJSON_GetObjectItemCaseSensitive(item, "use_time");
+        const cJSON *useGravity = cJSON_GetObjectItemCaseSensitive(item, "use_gravity");
+        const cJSON *useTemperature = cJSON_GetObjectItemCaseSensitive(item, "use_temperature");
+        const cJSON *conditionMode = cJSON_GetObjectItemCaseSensitive(item, "condition_mode");
         FermentationStep *step = &result.steps[i];
         valid = fieldsValid(item, stepFields, sizeof(stepFields) / sizeof(stepFields[0])) &&
             readName(item, step->name) && cJSON_IsNumber(target) && isfinite(target->valuedouble) &&
             target->valuedouble >= -55 && target->valuedouble <= 125 &&
             cJSON_IsNumber(days) && isfinite(days->valuedouble) && days->valuedouble > 0 &&
-            days->valuedouble <= 365 && days->valuedouble * (double)RECIPE_DAY_US >= 1000000;
+            days->valuedouble <= 365 && days->valuedouble * (double)RECIPE_DAY_US >= 1000000 &&
+            (!useTime || cJSON_IsBool(useTime)) &&
+            (!useGravity || cJSON_IsBool(useGravity)) &&
+            (!useTemperature || cJSON_IsBool(useTemperature)) &&
+            (!conditionMode || (cJSON_IsString(conditionMode) &&
+                (!strcmp(conditionMode->valuestring, "any") || !strcmp(conditionMode->valuestring, "all"))));
         if (!valid) break;
         step->targetC = (float)target->valuedouble;
         step->maximumUs = (int64_t)llround(days->valuedouble * (double)RECIPE_DAY_US);
-        step->hasGravityLimit = gravity && !cJSON_IsNull(gravity);
+        step->useTime = useTime ? cJSON_IsTrue(useTime) : true;
+        step->useTemperature = useTemperature ? cJSON_IsTrue(useTemperature) : false;
+        step->conditionMode = (conditionMode && !strcmp(conditionMode->valuestring, "all"))
+            ? RECIPE_CONDITION_ALL : RECIPE_CONDITION_ANY;
+        const bool gravityPresent = gravity && !cJSON_IsNull(gravity);
+        if (useGravity) {
+            step->hasGravityLimit = cJSON_IsTrue(useGravity);
+            if (step->hasGravityLimit != gravityPresent) { valid = false; break; }
+        } else {
+            step->hasGravityLimit = gravityPresent;
+        }
         if (step->hasGravityLimit) {
             valid = cJSON_IsNumber(gravity) && isfinite(gravity->valuedouble) &&
                 gravity->valuedouble >= -10 && gravity->valuedouble <= 50;
             if (valid) step->gravityLimit = (float)gravity->valuedouble;
+        }
+        if (!step->useTime && !step->hasGravityLimit && !step->useTemperature) {
+            valid = false;
+            break;
         }
     }
     cJSON_Delete(root);
@@ -123,6 +148,11 @@ cJSON *fermentation_recipe_json(const FermentationRecipe *recipe) {
         if (!cJSON_AddStringToObject(item, "name", step->name) ||
             !cJSON_AddNumberToObject(item, "target_c", round(step->targetC * 1000000.0) / 1000000.0) ||
             !cJSON_AddNumberToObject(item, "max_days", (double)step->maximumUs / RECIPE_DAY_US) ||
+            !cJSON_AddBoolToObject(item, "use_time", step->useTime) ||
+            !cJSON_AddBoolToObject(item, "use_gravity", step->hasGravityLimit) ||
+            !cJSON_AddBoolToObject(item, "use_temperature", step->useTemperature) ||
+            !cJSON_AddStringToObject(item, "condition_mode",
+                step->conditionMode == RECIPE_CONDITION_ALL ? "all" : "any") ||
             !(step->hasGravityLimit
                 ? cJSON_AddNumberToObject(item, "gravity_limit", round(step->gravityLimit * 1000000.0) / 1000000.0)
                 : cJSON_AddNullToObject(item, "gravity_limit"))) goto failure;

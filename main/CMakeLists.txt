@@ -14,6 +14,7 @@ idf_component_register(
         "Mar2406Touch.c"
         "DisplayTest.c"
         "RtcClock.c"
+        "SystemTimings.c"
         "TemperatureControl.c"
         "TemperatureControlLogic.c"
         "FermentationRecipe.c"

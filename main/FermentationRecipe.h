@@ -15,10 +15,15 @@ typedef struct {
     double elapsedDays;
     double maximumDays;
     bool hasGravityLimit;
+    bool useTime;
+    bool useTemperature;
+    uint8_t conditionMode;
     float gravityLimit;
     uint8_t gravityUnit;
     uint8_t confirmationCount;
+    uint8_t tempConfirmationCount;
     bool gravityAvailable;
+    bool allSensorsFailed;
     bool storageOk;
     esp_err_t lastError;
     int64_t updatedAtUs;

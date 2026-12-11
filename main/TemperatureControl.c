@@ -1,6 +1,8 @@
 #include "TemperatureControl.h"
+#include "IspindelReceiver.h"
 #include "LocalTemperature.h"
 #include "RelayConfig.h"
+#include "SystemTimings.h"
 #include "sdkconfig.h"
 
 #include <inttypes.h>
@@ -16,7 +18,6 @@
 static const char *TAG = "CONTROL";
 static const int OFF = RELAY_ACTIVE_LOW ? 1 : 0;
 static const int ON = RELAY_ACTIVE_LOW ? 0 : 1;
-static const uint32_t PERIOD_MS = 500;
 static QueueHandle_t commands;
 static QueueHandle_t statuses;
 static bool started;
@@ -26,21 +27,22 @@ static const bool ENABLED_AT_BOOT = true;
 static const bool ENABLED_AT_BOOT = false;
 #endif
 
-static const TemperatureControlSettings limits = {
-    .minimumC = CONFIG_BEER_CONTROL_MIN_CENTIC / 100.0f,
-    .maximumC = CONFIG_BEER_CONTROL_MAX_CENTIC / 100.0f,
-    .compressorOffUs = (int64_t)CONFIG_BEER_CONTROL_COMPRESSOR_OFF_SECONDS * 1000000,
-    .compressorOnUs = (int64_t)CONFIG_BEER_CONTROL_COMPRESSOR_ON_SECONDS * 1000000,
-    .changeoverUs = (int64_t)CONFIG_BEER_CONTROL_CHANGEOVER_SECONDS * 1000000,
-};
 static atomic_uint differentials =
     ((unsigned)CONFIG_BEER_CONTROL_HEATING_DIFF_CENTIC << 16) |
     CONFIG_BEER_CONTROL_COOLING_DIFF_CENTIC;
 
 static TemperatureControlSettings settingsFor(unsigned packed) {
-    TemperatureControlSettings settings = limits;
-    settings.heatingDifferentialC = (packed >> 16) / 100.0f;
-    settings.coolingDifferentialC = (packed & UINT16_MAX) / 100.0f;
+    SystemTimings timings;
+    system_timings_get(&timings);
+    TemperatureControlSettings settings = {
+        .minimumC = CONFIG_BEER_CONTROL_MIN_CENTIC / 100.0f,
+        .maximumC = CONFIG_BEER_CONTROL_MAX_CENTIC / 100.0f,
+        .heatingDifferentialC = (packed >> 16) / 100.0f,
+        .coolingDifferentialC = (packed & UINT16_MAX) / 100.0f,
+        .compressorOffUs = (int64_t)timings.compressorOffS * 1000000,
+        .compressorOnUs = (int64_t)timings.compressorOnS * 1000000,
+        .changeoverUs = (int64_t)timings.changeoverS * 1000000,
+    };
     return settings;
 }
 
@@ -124,6 +126,14 @@ const char *temperature_control_state_name(TemperatureControlState state) {
     }
 }
 
+const char *temperature_control_source_name(TemperatureSource source) {
+    switch (source) {
+        case TEMP_SOURCE_DS18B20: return "ds18b20";
+        case TEMP_SOURCE_ISPINDEL: return "ispindel";
+        default: return "none";
+    }
+}
+
 static void controlTask(void *context) {
     (void)context;
     TemperatureControlCommand command = {
@@ -134,6 +144,7 @@ static void controlTask(void *context) {
     temperature_control_logic_initialize(&logic, esp_timer_get_time());
     TemperatureControlOutput appliedOutput = CONTROL_OUTPUT_OFF;
     TemperatureControlState previousState = CONTROL_CONFIG_FAULT;
+    TemperatureSource previousSource = TEMP_SOURCE_NONE;
     bool outputFault = false;
     float previousTarget = NAN;
     TickType_t lastWake = xTaskGetTickCount();
@@ -141,16 +152,40 @@ static void controlTask(void *context) {
     for (;;) {
         // Nao espera rede, RTC nem conversao do sensor.
         (void)xQueueReceive(commands, &command, 0);
+        SystemTimings timings;
+        system_timings_get(&timings);
         const TemperatureControlSettings settings = settingsFor(atomic_load(&differentials));
         LocalTemperature sample = {0};
         const bool haveSample = local_temperature_latest(&sample);
         const int64_t nowUs = esp_timer_get_time();
-        const bool valid = haveSample && sample.valid && isfinite(sample.temperatureC) &&
+        const int64_t dsMaxAgeUs = (int64_t)timings.dsFailsafeMs * 1000;
+        const bool dsValid = haveSample && sample.valid && isfinite(sample.temperatureC) &&
             sample.temperatureC >= settings.minimumC && sample.temperatureC <= settings.maximumC &&
             sample.sampledAtUs >= 0 && nowUs >= sample.sampledAtUs &&
-            nowUs - sample.sampledAtUs <= (int64_t)CONFIG_BEER_CONTROL_SENSOR_MAX_AGE_MS * 1000;
+            nowUs - sample.sampledAtUs <= dsMaxAgeUs;
+
+        TemperatureSource source = TEMP_SOURCE_NONE;
+        float measuredC = NAN;
+        bool valid = false;
+        if (dsValid) {
+            source = TEMP_SOURCE_DS18B20;
+            measuredC = sample.temperatureC;
+            valid = true;
+        } else {
+            IspindelReading ispindel = {0};
+            if (ispindel_receiver_latest(&ispindel) &&
+                ispindel_reading_is_current(&ispindel, nowUs) &&
+                isfinite(ispindel.packet.temperatureC) &&
+                ispindel.packet.temperatureC >= settings.minimumC &&
+                ispindel.packet.temperatureC <= settings.maximumC) {
+                source = TEMP_SOURCE_ISPINDEL;
+                measuredC = ispindel.packet.temperatureC;
+                valid = true;
+            }
+        }
+
         TemperatureControlDecision decision = temperature_control_logic_step(
-            &logic, &settings, command, sample.temperatureC, valid, nowUs);
+            &logic, &settings, command, measuredC, valid, nowUs);
 
         if (outputFault) {
             // Falha de escrita fica travada ate reiniciar; nao tenta novas partidas.
@@ -177,8 +212,9 @@ static void controlTask(void *context) {
 
         const TemperatureControlStatus status = {
             .state = decision.state,
+            .sensorSource = source,
             .targetC = command.targetC,
-            .measuredC = valid ? sample.temperatureC : NAN,
+            .measuredC = valid ? measuredC : NAN,
             .sensorValid = valid,
             .enabled = command.enabled,
             .heaterOn = decision.output == CONTROL_OUTPUT_HEATER,
@@ -187,15 +223,20 @@ static void controlTask(void *context) {
             .updatedAtUs = nowUs,
         };
         xQueueOverwrite(statuses, &status);
-        if (status.state != previousState || status.targetC != previousTarget) {
+        if (status.state != previousState || status.targetC != previousTarget ||
+            status.sensorSource != previousSource) {
             ESP_LOGI(TAG, "%s | alvo=%.2f C | sensor=%s | aquecedor=%d refrigerador=%d | espera=%" PRIu32 " s",
                      temperature_control_state_name(status.state), (double)status.targetC,
-                     status.sensorValid ? "OK" : "INDISPONIVEL", status.heaterOn,
-                     status.coolerOn, status.waitSeconds);
+                     status.sensorSource == TEMP_SOURCE_DS18B20 ? "DS18B20" :
+                     status.sensorSource == TEMP_SOURCE_ISPINDEL ? "ISPINDEL (FALLBACK)" : "INDISPONIVEL",
+                     status.heaterOn, status.coolerOn, status.waitSeconds);
             previousState = status.state;
             previousTarget = status.targetC;
+            previousSource = status.sensorSource;
         }
-        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(PERIOD_MS));
+        const TickType_t periodTicks = pdMS_TO_TICKS(timings.controlPeriodMs);
+        if (xTaskGetTickCount() - lastWake >= periodTicks) lastWake = xTaskGetTickCount();
+        vTaskDelayUntil(&lastWake, periodTicks);
     }
 }
 

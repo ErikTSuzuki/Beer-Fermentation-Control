@@ -11,12 +11,20 @@
 #define RECIPE_JSON_MAX 4096
 #define RECIPE_DAY_US INT64_C(86400000000)
 
+typedef enum {
+    RECIPE_CONDITION_ANY = 0, // OU
+    RECIPE_CONDITION_ALL = 1, // E
+} RecipeConditionMode;
+
 typedef struct {
     char name[RECIPE_NAME_SIZE];
     float targetC;
     int64_t maximumUs;
     float gravityLimit;
     bool hasGravityLimit;
+    bool useTime;
+    bool useTemperature;
+    uint8_t conditionMode;
 } FermentationStep;
 
 typedef struct {
@@ -28,8 +36,17 @@ typedef struct {
 } FermentationRecipe;
 
 typedef enum { RECIPE_IDLE, RECIPE_RUNNING, RECIPE_COMPLETED, RECIPE_FAULT } FermentationRecipeState;
-typedef enum { RECIPE_REASON_NONE, RECIPE_REASON_STARTED, RECIPE_REASON_GRAVITY,
-               RECIPE_REASON_TIME, RECIPE_REASON_CANCELLED, RECIPE_REASON_SKIPPED } FermentationRecipeReason;
+typedef enum {
+    RECIPE_REASON_NONE = 0,
+    RECIPE_REASON_STARTED = 1,
+    RECIPE_REASON_GRAVITY = 2,
+    RECIPE_REASON_TIME = 3,
+    RECIPE_REASON_CANCELLED = 4,
+    RECIPE_REASON_SKIPPED = 5,
+    RECIPE_REASON_TEMPERATURE = 6,
+    RECIPE_REASON_COMBINED = 7,
+    RECIPE_REASON_SENSOR_FAILSAFE = 8,
+} FermentationRecipeReason;
 
 typedef struct {
     bool valid;
@@ -40,10 +57,18 @@ typedef struct {
 } RecipeGravitySample;
 
 typedef struct {
+    bool valid;
+    float temperatureC;
+    float heatingDiffC;
+    float coolingDiffC;
+} RecipeTemperatureSample;
+
+typedef struct {
     FermentationRecipeState state;
     FermentationRecipeReason reason;
     uint8_t stepIndex;
     uint8_t confirmationCount;
+    uint8_t tempConfirmationCount;
     int64_t elapsedUs;
     int64_t lastTickUs;
     int64_t enteredAtUs;
@@ -62,6 +87,6 @@ bool fermentation_recipe_skip(const FermentationRecipe *recipe, FermentationReci
 // true quando muda de etapa ou conclui. Nunca acessa GPIO, rede, RTC ou flash.
 bool fermentation_recipe_tick(const FermentationRecipe *recipe,
     FermentationRecipeProgress *progress, RecipeGravitySample sample,
-    int64_t maximumSampleAgeUs, int64_t nowUs);
+    RecipeTemperatureSample tempSample, int64_t maximumSampleAgeUs, int64_t nowUs);
 
 #endif

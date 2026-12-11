@@ -23,6 +23,8 @@ bool fermentation_recipe_valid(const FermentationRecipe *recipe) {
         if (!nameValid(step->name) || !isfinite(step->targetC) ||
             step->targetC < -55.0f || step->targetC > 125.0f ||
             step->maximumUs < INT64_C(1000000) || step->maximumUs > 365 * RECIPE_DAY_US ||
+            (!step->useTime && !step->hasGravityLimit && !step->useTemperature) ||
+            (step->conditionMode != RECIPE_CONDITION_ANY && step->conditionMode != RECIPE_CONDITION_ALL) ||
             (step->hasGravityLimit && !fermentation_recipe_gravity_valid(recipe->gravityUnit, step->gravityLimit))) return false;
     }
     return true;
@@ -37,6 +39,7 @@ static bool advance(const FermentationRecipe *recipe, FermentationRecipeProgress
                     FermentationRecipeReason reason, int64_t nowUs) {
     p->reason = reason;
     p->confirmationCount = 0;
+    p->tempConfirmationCount = 0;
     if (p->stepIndex + 1 < recipe->stepCount) {
         ++p->stepIndex;
         p->elapsedUs = 0;
@@ -57,7 +60,7 @@ bool fermentation_recipe_skip(const FermentationRecipe *recipe, FermentationReci
 
 bool fermentation_recipe_tick(const FermentationRecipe *recipe,
     FermentationRecipeProgress *p, RecipeGravitySample sample,
-    int64_t maximumSampleAgeUs, int64_t nowUs) {
+    RecipeTemperatureSample tempSample, int64_t maximumSampleAgeUs, int64_t nowUs) {
     if (p->state != RECIPE_RUNNING) return false;
     if (nowUs < 0 || !fermentation_recipe_valid(recipe) || p->stepIndex >= recipe->stepCount) {
         p->state = RECIPE_FAULT;
@@ -66,15 +69,16 @@ bool fermentation_recipe_tick(const FermentationRecipe *recipe,
     const FermentationStep *step = &recipe->steps[p->stepIndex];
     const int64_t delta = nowUs >= p->lastTickUs ? nowUs - p->lastTickUs : 0;
     p->lastTickUs = nowUs;
-    // Saturacao evita overflow; o prazo nunca depende da validade da densidade.
+    // Saturacao evita overflow; o prazo continua contando para limite da etapa/failsafe.
     if (p->elapsedUs < step->maximumUs) {
         const int64_t left = step->maximumUs - p->elapsedUs;
         p->elapsedUs += delta < left ? delta : left;
     }
 
-    const bool fresh = sample.valid && sample.unit == recipe->gravityUnit &&
-        fermentation_recipe_gravity_valid(sample.unit, sample.gravity) && sample.receivedAtUs >= p->enteredAtUs &&
+    const bool gravityAlive = sample.valid && sample.receivedAtUs >= 0 &&
         sample.receivedAtUs <= nowUs && nowUs - sample.receivedAtUs <= maximumSampleAgeUs;
+    const bool fresh = gravityAlive && sample.unit == recipe->gravityUnit &&
+        fermentation_recipe_gravity_valid(sample.unit, sample.gravity) && sample.receivedAtUs >= p->enteredAtUs;
     const bool sameIdentity = p->havePreviousGravity &&
         sample.sensorId == p->previousGravity.sensorId && sample.bootId == p->previousGravity.bootId &&
         sample.sequence == p->previousGravity.sequence;
@@ -89,14 +93,57 @@ bool fermentation_recipe_tick(const FermentationRecipe *recipe,
             p->confirmationCount = 0;
         p->previousGravity = sample;
         p->havePreviousGravity = true;
-        if (step->hasGravityLimit && sample.gravity <= step->gravityLimit) ++p->confirmationCount;
-        else p->confirmationCount = 0;
+        if (step->hasGravityLimit && sample.gravity <= step->gravityLimit) {
+            if (p->confirmationCount < recipe->confirmationSamples) ++p->confirmationCount;
+        } else {
+            p->confirmationCount = 0;
+        }
     }
 
-    // Em empate, registra tempo; no maximo uma transicao por ciclo.
-    if (p->elapsedUs >= step->maximumUs)
-        return advance(recipe, p, RECIPE_REASON_TIME, nowUs);
-    if (step->hasGravityLimit && p->confirmationCount >= recipe->confirmationSamples)
-        return advance(recipe, p, RECIPE_REASON_GRAVITY, nowUs);
+    const bool tempAlive = tempSample.valid && isfinite(tempSample.temperatureC) &&
+        isfinite(tempSample.heatingDiffC) && isfinite(tempSample.coolingDiffC);
+    if (step->useTemperature && tempAlive &&
+        tempSample.temperatureC >= step->targetC - tempSample.heatingDiffC &&
+        tempSample.temperatureC <= step->targetC + tempSample.coolingDiffC) {
+        if (p->tempConfirmationCount < recipe->confirmationSamples) ++p->tempConfirmationCount;
+    } else {
+        p->tempConfirmationCount = 0;
+    }
+
+    // Caso todos os sensores falhem (DS18B20 e iSpindel), mantem a etapa atual
+    // ate o fim do tempo limite da etapa e encerra a receita nessa etapa.
+    const bool allSensorsFailed = !tempAlive && !gravityAlive;
+    if (allSensorsFailed) {
+        if (p->elapsedUs >= step->maximumUs) {
+            p->reason = RECIPE_REASON_SENSOR_FAILSAFE;
+            p->confirmationCount = 0;
+            p->tempConfirmationCount = 0;
+            p->state = RECIPE_COMPLETED;
+            return true;
+        }
+        return false;
+    }
+
+    const bool timeMet = step->useTime && p->elapsedUs >= step->maximumUs;
+    const bool gravityMet = step->hasGravityLimit && p->confirmationCount >= recipe->confirmationSamples;
+    const bool tempMet = step->useTemperature && p->tempConfirmationCount >= recipe->confirmationSamples;
+
+    if (step->conditionMode == RECIPE_CONDITION_ALL) {
+        const bool allMet = (!step->useTime || timeMet) &&
+            (!step->hasGravityLimit || gravityMet) &&
+            (!step->useTemperature || tempMet);
+        if (!allMet) return false;
+        const unsigned enabledCount = (unsigned)step->useTime + (unsigned)step->hasGravityLimit +
+            (unsigned)step->useTemperature;
+        const FermentationRecipeReason reason = enabledCount > 1 ? RECIPE_REASON_COMBINED :
+            step->useTime ? RECIPE_REASON_TIME :
+            step->hasGravityLimit ? RECIPE_REASON_GRAVITY : RECIPE_REASON_TEMPERATURE;
+        return advance(recipe, p, reason, nowUs);
+    }
+
+    // Modo OU: em empate, prioriza tempo > densidade > temperatura.
+    if (timeMet) return advance(recipe, p, RECIPE_REASON_TIME, nowUs);
+    if (gravityMet) return advance(recipe, p, RECIPE_REASON_GRAVITY, nowUs);
+    if (tempMet) return advance(recipe, p, RECIPE_REASON_TEMPERATURE, nowUs);
     return false;
 }
