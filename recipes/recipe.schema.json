@@ -19,7 +19,11 @@
           "name": {"type": "string", "minLength": 1, "maxLength": 48},
           "target_c": {"type": "number", "minimum": -55, "maximum": 125},
           "max_days": {"type": "number", "minimum": 0.000011574074074074074, "maximum": 365},
-          "gravity_limit": {"type": ["number", "null"]}
+          "gravity_limit": {"type": ["number", "null"]},
+          "use_time": {"type": "boolean", "default": true},
+          "use_gravity": {"type": "boolean"},
+          "use_temperature": {"type": "boolean", "default": false},
+          "condition_mode": {"enum": ["any", "all"], "default": "any"}
         }
       }
     }

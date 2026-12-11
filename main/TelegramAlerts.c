@@ -4,6 +4,7 @@
 #if CONFIG_BEER_TELEGRAM_ALERTS
 
 #include "IspindelReceiver.h"
+#include "SystemTimings.h"
 #include "TemperatureControl.h"
 #include "WifiStation.h"
 
@@ -23,10 +24,7 @@
 
 static const char *TAG = "TELEGRAM";
 static const int64_t RETRY_US = INT64_C(30000000);
-static const int64_t CONTROL_MAX_AGE_US = INT64_C(2000000);
 static const int64_t SENSOR_BOOT_GRACE_US = INT64_C(15000000);
-static const int64_t ISPINDEL_TIMEOUT_US = (int64_t)CONFIG_BEER_ISPINDEL_STALE_SECONDS * 1000000;
-static const int64_t DEVIATION_TIMEOUT_US = (int64_t)CONFIG_BEER_TELEGRAM_DEVIATION_SECONDS * 1000000;
 static const time_t CLOCK_MINIMUM = 1704067200; // 2024-01-01 UTC
 
 enum { MESSAGE_CAPACITY = 256, RESPONSE_CAPACITY = 4096 };
@@ -128,7 +126,7 @@ static const char *controlFault(const TemperatureControlStatus *control, bool cu
     switch (control->state) {
         case CONTROL_SENSOR_FAULT:
             return nowUs >= SENSOR_BOOT_GRACE_US
-                ? "Alerta Beer Monitor: leitura do DS18B20 inválida ou ausente. Controle térmico interrompido."
+                ? "Alerta Beer Monitor: leitura de temperatura indisponível (DS18B20 e iSpindel). Controle térmico interrompido."
                 : NULL;
         case CONTROL_OUTPUT_FAULT:
             return "Alerta Beer Monitor: o firmware detectou uma falha ao acionar os relés.";
@@ -140,7 +138,7 @@ static const char *controlFault(const TemperatureControlStatus *control, bool cu
 }
 
 static void checkDeviation(Alert *alert, Deviation *deviation, const TemperatureControlStatus *control,
-                           bool usable, int64_t nowUs) {
+                           bool usable, uint32_t deviationSeconds, int64_t nowUs) {
     if (!usable) {
         // Preserva um alerta ja aberto ate que uma medicao valida confirme o retorno.
         deviation->side = 0;
@@ -177,26 +175,26 @@ static void checkDeviation(Alert *alert, Deviation *deviation, const Temperature
     if (deviation->side != side || deviation->targetC != control->targetC || deviation->limitC != limitC) {
         *deviation = (Deviation){.side = side, .sinceUs = nowUs, .targetC = control->targetC, .limitC = limitC};
     }
-    if (nowUs - deviation->sinceUs >= DEVIATION_TIMEOUT_US) {
+    if (nowUs - deviation->sinceUs >= (int64_t)deviationSeconds * 1000000) {
         char message[MESSAGE_CAPACITY];
         snprintf(message, sizeof(message),
-                 "Alerta Beer Monitor: temperatura %s da faixa por pelo menos %d s. "
+                 "Alerta Beer Monitor: temperatura %s da faixa por pelo menos %lu s. "
                  "Atual: %.2f °C. Alvo: %.2f °C. Faixa: %.2f a %.2f °C.",
-                 side > 0 ? "acima" : "abaixo", CONFIG_BEER_TELEGRAM_DEVIATION_SECONDS,
+                 side > 0 ? "acima" : "abaixo", (unsigned long)deviationSeconds,
                  control->measuredC, control->targetC, lowerC, upperC);
         setAlert(alert, message);
     }
 }
 
-static void checkIspindel(Alert *alert, const IspindelReading *reading, int64_t nowUs) {
+static void checkIspindel(Alert *alert, const IspindelReading *reading, uint32_t staleSeconds, int64_t nowUs) {
     // Uma rejeicao preserva o instante da ultima leitura aceita. Sem leituras,
     // o prazo conta desde a inicializacao do ESP32 (receivedAtUs igual a zero).
-    if (nowUs - reading->receivedAtUs < ISPINDEL_TIMEOUT_US) {
+    if (nowUs - reading->receivedAtUs < (int64_t)staleSeconds * 1000000) {
         setAlert(alert, NULL);
     } else if (!alert->active) {
         char message[MESSAGE_CAPACITY];
-        snprintf(message, sizeof(message), "Alerta Beer Monitor: iSpindel sem leitura válida há pelo menos %d s.",
-                 CONFIG_BEER_ISPINDEL_STALE_SECONDS);
+        snprintf(message, sizeof(message), "Alerta Beer Monitor: iSpindel sem leitura válida há pelo menos %lu s.",
+                 (unsigned long)staleSeconds);
         setAlert(alert, message);
     }
 }
@@ -232,15 +230,19 @@ static void telegramTask(void *context) {
         const bool haveControl = temperature_control_latest(&control);
         IspindelReading reading = {0};
         (void)ispindel_receiver_latest(&reading);
+        SystemTimings timings;
+        system_timings_get(&timings);
+        int64_t controlMaxAge = (int64_t)timings.controlPeriodMs * 4000;
+        if (controlMaxAge < INT64_C(2000000)) controlMaxAge = INT64_C(2000000);
         const int64_t nowUs = esp_timer_get_time();
         const bool current = haveControl && nowUs >= control.updatedAtUs &&
-            nowUs - control.updatedAtUs <= CONTROL_MAX_AGE_US;
+            nowUs - control.updatedAtUs <= controlMaxAge;
         const char *fault = controlFault(&control, current, nowUs);
         setAlert(&alerts[CONTROL_FAULT], fault);
         const bool usable = current && !fault && (!control.enabled ||
             (control.sensorValid && isfinite(control.measuredC) && isfinite(control.targetC)));
-        checkDeviation(&alerts[TEMPERATURE_DEVIATION], &deviation, &control, usable, nowUs);
-        checkIspindel(&alerts[ISPINDEL_TIMEOUT], &reading, nowUs);
+        checkDeviation(&alerts[TEMPERATURE_DEVIATION], &deviation, &control, usable, timings.telegramDeviationS, nowUs);
+        checkIspindel(&alerts[ISPINDEL_TIMEOUT], &reading, timings.ispindelStaleS, nowUs);
 
         if (nowUs >= retryAtUs && wifi_station_is_connected()) {
             if (time(NULL) < CLOCK_MINIMUM) {

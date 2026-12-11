@@ -6,6 +6,7 @@
 #include "IspindelReceiver.h"
 #include "LocalTemperature.h"
 #include "RtcClock.h"
+#include "SystemTimings.h"
 #include "TelemetryBuffer.h"
 #include "TemperatureControl.h"
 #include "WifiStation.h"
@@ -149,6 +150,8 @@ static bool addTimestampMs(cJSON *root, int64_t wallTimeMs) {
 // Usa as mesmas caixas postais da tela, sem retirar dados das filas.
 // Nao registra amostras invalidas ou antigas como se fossem atuais.
 static bool captureSample(TelemetrySample *sample, uint32_t bootId) {
+    SystemTimings timingsCfg;
+    system_timings_get(&timingsCfg);
     LocalTemperature local = {0};
     IspindelReading remote = {0};
     TemperatureControlStatus control = {0};
@@ -158,16 +161,20 @@ static bool captureSample(TelemetrySample *sample, uint32_t bootId) {
     const bool haveControl = temperature_control_latest(&control);
     const bool haveRecipe = fermentation_recipe_latest(&recipe);
     const int64_t nowUs = esp_timer_get_time();
-    const TickType_t now = xTaskGetTickCount();
+    int64_t controlMaxAge = (int64_t)timingsCfg.controlPeriodMs * 4000;
+    if (controlMaxAge < INT64_C(2000000)) controlMaxAge = INT64_C(2000000);
+    int64_t recipeMaxAge = (int64_t)timingsCfg.recipePeriodMs * 3000;
+    if (recipeMaxAge < INT64_C(2500000)) recipeMaxAge = INT64_C(2500000);
     const bool localOk = haveLocal && local.valid && isfinite(local.temperatureC) &&
-        now - local.sampledAt <= pdMS_TO_TICKS(5000);
+        local.sampledAtUs >= 0 && nowUs >= local.sampledAtUs &&
+        nowUs - local.sampledAtUs <= (int64_t)timingsCfg.dsFailsafeMs * 1000;
     const BrewTelemetry *p = &remote.packet;
     const bool remoteOk = haveRemote && ispindel_reading_is_current(&remote, nowUs) &&
         isfinite(p->temperatureC) && isfinite(p->tiltDegrees) && isfinite(p->gravity) && isfinite(p->batteryV);
     const bool controlOk = haveControl && nowUs >= control.updatedAtUs &&
-        nowUs - control.updatedAtUs <= INT64_C(2000000);
+        nowUs - control.updatedAtUs <= controlMaxAge;
     const bool recipeOk = haveRecipe && nowUs >= recipe.updatedAtUs &&
-        nowUs - recipe.updatedAtUs <= INT64_C(2500000);
+        nowUs - recipe.updatedAtUs <= recipeMaxAge;
     if (!localOk && !remoteOk && !controlOk && !recipeOk) return false;
 
     *sample = (TelemetrySample){
@@ -197,6 +204,8 @@ static bool captureSample(TelemetrySample *sample, uint32_t bootId) {
         if (control.sensorValid) sample->controlFlags |= TELEMETRY_CTRL_SENSOR_VALID;
         if (control.heaterOn) sample->controlFlags |= TELEMETRY_CTRL_HEATER_ON;
         if (control.coolerOn) sample->controlFlags |= TELEMETRY_CTRL_COOLER_ON;
+        if (control.sensorSource == TEMP_SOURCE_DS18B20) sample->controlFlags |= TELEMETRY_CTRL_SOURCE_DS18B20;
+        else if (control.sensorSource == TEMP_SOURCE_ISPINDEL) sample->controlFlags |= TELEMETRY_CTRL_SOURCE_ISPINDEL;
     }
     if (recipeOk) {
         sample->flags |= TELEMETRY_FLAG_RECIPE;
@@ -265,11 +274,14 @@ static int formatSamplePayload(const TelemetrySample *sample, uint32_t currentBo
         const TemperatureControlState controlState = (TemperatureControlState)sample->controlState;
         cJSON *state = cJSON_AddObjectToObject(root, "estado-controle");
         cJSON *context = state ? cJSON_AddObjectToObject(state, "context") : NULL;
+        const char *sensorSource = (sample->controlFlags & TELEMETRY_CTRL_SOURCE_DS18B20) ? "ds18b20" :
+            (sample->controlFlags & TELEMETRY_CTRL_SOURCE_ISPINDEL) ? "ispindel" : "none";
         if (!context || !cJSON_AddNumberToObject(root, "temperatura-alvo", sample->targetC) ||
             !cJSON_AddNumberToObject(state, "value", sample->controlState) ||
             !cJSON_AddStringToObject(context, "estado", temperature_control_state_name(controlState)) ||
             !cJSON_AddBoolToObject(context, "habilitado", (sample->controlFlags & TELEMETRY_CTRL_ENABLED) != 0) ||
             !cJSON_AddBoolToObject(context, "sensor_valido", (sample->controlFlags & TELEMETRY_CTRL_SENSOR_VALID) != 0) ||
+            !cJSON_AddStringToObject(context, "sensor_fonte", sensorSource) ||
             !cJSON_AddBoolToObject(context, "aquecedor", (sample->controlFlags & TELEMETRY_CTRL_HEATER_ON) != 0) ||
             !cJSON_AddBoolToObject(context, "refrigerador", (sample->controlFlags & TELEMETRY_CTRL_COOLER_ON) != 0) ||
             !cJSON_AddNumberToObject(context, "espera_s", sample->waitSeconds)) goto failure;
@@ -430,7 +442,43 @@ static bool boundedInteger(const cJSON *root, const char *key, unsigned minimum,
     return true;
 }
 
-static esp_err_t saveRemoteSettings(const cJSON *root, bool wifi) {
+static esp_err_t saveRemoteTimings(const cJSON *root) {
+    const cJSON *t = cJSON_GetObjectItemCaseSensitive(root, "timings");
+    if (cJSON_GetArraySize(root) != 6 || !uniqueFields(t) || cJSON_GetArraySize(t) != 11)
+        return ESP_ERR_INVALID_ARG;
+    unsigned dsSampleMs, controlPeriodMs, compressorOffS, compressorOnS, changeoverS;
+    unsigned dsFailsafeMs, ispindelStaleS, mqttIntervalS, recipePeriodMs, recipeSaveS, telegramDevS;
+    const bool valid =
+        boundedInteger(t, "ds_sample_ms", TIMING_DS_SAMPLE_MIN_MS, TIMING_DS_SAMPLE_MAX_MS, &dsSampleMs) &&
+        boundedInteger(t, "control_period_ms", TIMING_CONTROL_PERIOD_MIN_MS, TIMING_CONTROL_PERIOD_MAX_MS, &controlPeriodMs) &&
+        boundedInteger(t, "compressor_off_s", TIMING_COMPRESSOR_OFF_MIN_S, TIMING_COMPRESSOR_OFF_MAX_S, &compressorOffS) &&
+        boundedInteger(t, "compressor_on_s", TIMING_COMPRESSOR_ON_MIN_S, TIMING_COMPRESSOR_ON_MAX_S, &compressorOnS) &&
+        boundedInteger(t, "changeover_s", TIMING_CHANGEOVER_MIN_S, TIMING_CHANGEOVER_MAX_S, &changeoverS) &&
+        boundedInteger(t, "ds_failsafe_ms", TIMING_DS_FAILSAFE_MIN_MS, TIMING_DS_FAILSAFE_MAX_MS, &dsFailsafeMs) &&
+        boundedInteger(t, "ispindel_stale_s", TIMING_ISPINDEL_STALE_MIN_S, TIMING_ISPINDEL_STALE_MAX_S, &ispindelStaleS) &&
+        boundedInteger(t, "mqtt_interval_s", TIMING_MQTT_INTERVAL_MIN_S, TIMING_MQTT_INTERVAL_MAX_S, &mqttIntervalS) &&
+        boundedInteger(t, "recipe_period_ms", TIMING_RECIPE_PERIOD_MIN_MS, TIMING_RECIPE_PERIOD_MAX_MS, &recipePeriodMs) &&
+        boundedInteger(t, "recipe_save_s", TIMING_RECIPE_SAVE_MIN_S, TIMING_RECIPE_SAVE_MAX_S, &recipeSaveS) &&
+        boundedInteger(t, "telegram_deviation_s", TIMING_TELEGRAM_DEV_MIN_S, TIMING_TELEGRAM_DEV_MAX_S, &telegramDevS);
+    if (!valid) return ESP_ERR_INVALID_ARG;
+    const SystemTimings candidate = {
+        .dsSampleMs = dsSampleMs,
+        .controlPeriodMs = controlPeriodMs,
+        .compressorOffS = compressorOffS,
+        .compressorOnS = compressorOnS,
+        .changeoverS = changeoverS,
+        .dsFailsafeMs = dsFailsafeMs,
+        .ispindelStaleS = ispindelStaleS,
+        .mqttIntervalS = mqttIntervalS,
+        .recipePeriodMs = recipePeriodMs,
+        .recipeSaveS = recipeSaveS,
+        .telegramDeviationS = telegramDevS,
+    };
+    return system_timings_set(&candidate);
+}
+
+static esp_err_t saveRemoteSettings(const cJSON *root, bool wifi, bool timings) {
+    if (timings) return saveRemoteTimings(root);
     if (wifi) {
         if (!encryptedBroker()) return ESP_ERR_NOT_SUPPORTED;
         const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "ssid"));
@@ -478,17 +526,18 @@ static void dispatchCommand(esp_mqtt_client_handle_t client, const IncomingComma
     const bool skip = !strcmp(action->valuestring, "skip");
     const bool wifi = !strcmp(action->valuestring, "wifi");
     const bool hysteresis = !strcmp(action->valuestring, "hysteresis");
+    const bool timings = !strcmp(action->valuestring, "timings");
     const char *invalidCode = wifi ? "invalid_uplink" : hysteresis ? "invalid_hysteresis" :
-        skip ? "invalid_step" : "invalid_recipe";
+        timings ? "invalid_timings" : skip ? "invalid_step" : "invalid_recipe";
     const uint32_t expectedRevision = (uint32_t)revision->valuedouble;
     unsigned step;
     esp_err_t result = ESP_ERR_INVALID_ARG;
     if (atomic_load(&readyConnection) != command->connection) goto cleanup;
-    if (wifi || hysteresis) {
+    if (wifi || hysteresis || timings) {
         FermentationRecipeStatus status;
         result = pending->ticket ? ESP_ERR_TIMEOUT :
             (!fermentation_recipe_latest(&status) || status.revision != expectedRevision)
-                ? ESP_ERR_INVALID_STATE : saveRemoteSettings(root, wifi);
+                ? ESP_ERR_INVALID_STATE : saveRemoteSettings(root, wifi, timings);
         publishResult(client, id->valuestring, result, result == ESP_OK, invalidCode);
         goto cleanup;
     }
@@ -546,7 +595,23 @@ static bool publishState(esp_mqtt_client_handle_t client, const char *session) {
     wifi_ap_record_t ap;
     if (wifi_station_is_connected() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
         memcpy(ssid, ap.ssid, sizeof(ssid) - 1);
-    const bool complete = cJSON_AddStringToObject(root, "kind", "state") &&
+    SystemTimings timingsCfg;
+    system_timings_get(&timingsCfg);
+    cJSON *timings = cJSON_AddObjectToObject(root, "timings");
+    const bool timingsOk = timings != NULL &&
+        cJSON_AddNumberToObject(timings, "ds_sample_ms", timingsCfg.dsSampleMs) &&
+        cJSON_AddNumberToObject(timings, "control_period_ms", timingsCfg.controlPeriodMs) &&
+        cJSON_AddNumberToObject(timings, "compressor_off_s", timingsCfg.compressorOffS) &&
+        cJSON_AddNumberToObject(timings, "compressor_on_s", timingsCfg.compressorOnS) &&
+        cJSON_AddNumberToObject(timings, "changeover_s", timingsCfg.changeoverS) &&
+        cJSON_AddNumberToObject(timings, "ds_failsafe_ms", timingsCfg.dsFailsafeMs) &&
+        cJSON_AddNumberToObject(timings, "ispindel_stale_s", timingsCfg.ispindelStaleS) &&
+        cJSON_AddNumberToObject(timings, "mqtt_interval_s", timingsCfg.mqttIntervalS) &&
+        cJSON_AddNumberToObject(timings, "recipe_period_ms", timingsCfg.recipePeriodMs) &&
+        cJSON_AddNumberToObject(timings, "recipe_save_s", timingsCfg.recipeSaveS) &&
+        cJSON_AddNumberToObject(timings, "telegram_deviation_s", timingsCfg.telegramDeviationS);
+    const bool complete = timingsOk &&
+        cJSON_AddStringToObject(root, "kind", "state") &&
         cJSON_AddStringToObject(root, "session", session) &&
         cJSON_AddNumberToObject(root, "lease", (uint32_t)(esp_timer_get_time() / 1000000)) &&
         cJSON_AddNumberToObject(root, "revision", run.revision) &&
@@ -554,6 +619,8 @@ static bool publishState(esp_mqtt_client_handle_t client, const char *session) {
         cJSON_AddNumberToObject(root, "step", run.stepCount ? run.stepIndex + 1 : 0) &&
         cJSON_AddBoolToObject(root, "storage_ok", run.storageOk) &&
         cJSON_AddBoolToObject(root, "control_enabled", control.enabled) &&
+        cJSON_AddStringToObject(root, "control_sensor_source", temperature_control_source_name(control.sensorSource)) &&
+        cJSON_AddBoolToObject(root, "all_sensors_failed", run.allSensorsFailed) &&
         cJSON_AddNumberToObject(root, "heating_centic", lround(settings.heatingDifferentialC * 100.0)) &&
         cJSON_AddNumberToObject(root, "cooling_centic", lround(settings.coolingDifferentialC * 100.0)) &&
         cJSON_AddBoolToObject(root, "uplink_configurable", encryptedBroker() && wifi_station_can_configure()) &&
@@ -626,13 +693,13 @@ static void brokerTask(void *context) {
         .session.keepalive = 15,
         .network.reconnect_timeout_ms = 5000,
         .network.timeout_ms = 3000,
-        .buffer.size = 2048,
+        .buffer.size = 4096,
         .task.priority = 2,
         .task.stack_size = 6144,
         .outbox.limit = 16384,
     };
 
-    static char payload[2048];
+    static char payload[3072];
     esp_mqtt_client_handle_t client = NULL;
     int64_t lastClientAttemptUs = 0;
     bool attemptedClient = false;
@@ -648,9 +715,11 @@ static void brokerTask(void *context) {
     uint32_t overwrittenLogged = telemetry_storage_overwritten();
     bool offlineNoticeLogged = false;
     bool publishSoon = true, telemetrySoon = true;
-    const int64_t intervalUs = (int64_t)CONFIG_BEER_MQTT_INTERVAL_SECONDS * 1000000;
 
     for (;;) {
+        SystemTimings loopTimings;
+        system_timings_get(&loopTimings);
+        const int64_t intervalUs = (int64_t)loopTimings.mqttIntervalS * 1000000;
         const int64_t loopNowUs = esp_timer_get_time();
         if (!client && wifi_station_is_connected() &&
             (!attemptedClient || loopNowUs - lastClientAttemptUs >= CLIENT_RETRY_US)) {

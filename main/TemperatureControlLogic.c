@@ -10,12 +10,12 @@ bool temperature_control_settings_valid(const TemperatureControlSettings *s, flo
         s->heatingDifferentialC > 0.0f && s->coolingDifferentialC > 0.0f &&
         targetC - s->heatingDifferentialC >= s->minimumC &&
         targetC + s->coolingDifferentialC <= s->maximumC &&
-        s->compressorOffUs >= INT64_C(300000000) &&
+        s->compressorOffUs >= INT64_C(30000000) &&
         s->compressorOffUs <= INT64_C(3600000000) &&
-        s->compressorOnUs >= INT64_C(300000000) &&
+        s->compressorOnUs >= INT64_C(30000000) &&
         s->compressorOnUs <= INT64_C(3600000000) &&
         s->changeoverUs >= INT64_C(1000000) &&
-        s->changeoverUs <= INT64_C(300000000);
+        s->changeoverUs <= INT64_C(600000000);
 }
 
 void temperature_control_logic_initialize(TemperatureControlLogic *logic, int64_t nowUs) {

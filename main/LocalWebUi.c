@@ -2,6 +2,7 @@
 #include "FermentationRecipe.h"
 #include "IspindelReceiver.h"
 #include "LocalTemperature.h"
+#include "SystemTimings.h"
 #include "TemperatureControl.h"
 #include "WifiStation.h"
 #include "sdkconfig.h"
@@ -130,6 +131,8 @@ static void numberOrNull(cJSON *object, const char *key, double value, bool vali
 
 static esp_err_t statusPage(httpd_req_t *request) {
     if (!authorized(request, true)) return ESP_FAIL;
+    SystemTimings timingsCfg;
+    system_timings_get(&timingsCfg);
     TemperatureControlStatus control = {0};
     FermentationRecipeStatus recipe = {0};
     LocalTemperature local = {0};
@@ -139,16 +142,21 @@ static esp_err_t statusPage(httpd_req_t *request) {
     const bool haveLocal = local_temperature_latest(&local);
     const bool haveRemote = ispindel_receiver_latest(&remote);
     const int64_t now = esp_timer_get_time();
-    const bool controlOk = haveControl && recent(control.updatedAtUs, now, INT64_C(2000000));
-    const bool recipeOk = haveRecipe && recent(recipe.updatedAtUs, now, INT64_C(2500000));
-    const bool localOk = haveLocal && local.valid && recent(local.sampledAtUs, now, INT64_C(5000000));
+    int64_t controlMaxAge = (int64_t)timingsCfg.controlPeriodMs * 4000;
+    if (controlMaxAge < INT64_C(2000000)) controlMaxAge = INT64_C(2000000);
+    int64_t recipeMaxAge = (int64_t)timingsCfg.recipePeriodMs * 3000;
+    if (recipeMaxAge < INT64_C(2500000)) recipeMaxAge = INT64_C(2500000);
+    const bool controlOk = haveControl && recent(control.updatedAtUs, now, controlMaxAge);
+    const bool recipeOk = haveRecipe && recent(recipe.updatedAtUs, now, recipeMaxAge);
+    const bool localOk = haveLocal && local.valid && recent(local.sampledAtUs, now, (int64_t)timingsCfg.dsFailsafeMs * 1000);
     const bool remoteOk = haveRemote && ispindel_reading_is_current(&remote, now);
     cJSON *root = cJSON_CreateObject();
     cJSON *sensors = root ? cJSON_AddObjectToObject(root, "sensors") : NULL;
     cJSON *controller = root ? cJSON_AddObjectToObject(root, "control") : NULL;
     cJSON *run = root ? cJSON_AddObjectToObject(root, "recipe") : NULL;
     cJSON *caps = root ? cJSON_AddObjectToObject(root, "capabilities") : NULL;
-    if (!sensors || !controller || !run || !caps) {
+    cJSON *timings = root ? cJSON_AddObjectToObject(root, "timings") : NULL;
+    if (!sensors || !controller || !run || !caps || !timings) {
         cJSON_Delete(root);
         return message(request, "503 Service Unavailable", "{\"error\":\"no_memory\"}");
     }
@@ -165,6 +173,9 @@ static esp_err_t statusPage(httpd_req_t *request) {
         remote.packet.header.gravityUnit == BREW_UNIT_PLATO ? "plato" : "unknown");
     cJSON_AddBoolToObject(controller, "available", controlOk);
     numberOrNull(controller, "target_c", control.targetC, controlOk);
+    numberOrNull(controller, "measured_c", control.measuredC, controlOk && control.sensorValid);
+    cJSON_AddStringToObject(controller, "sensor_source",
+        controlOk ? temperature_control_source_name(control.sensorSource) : "none");
     cJSON_AddNumberToObject(controller, "state", control.state);
     cJSON_AddStringToObject(controller, "state_name", controlOk ? temperature_control_state_name(control.state) : "SEM RESPOSTA");
     cJSON_AddBoolToObject(controller, "enabled", controlOk && control.enabled);
@@ -180,8 +191,14 @@ static esp_err_t statusPage(httpd_req_t *request) {
     cJSON_AddNumberToObject(run, "elapsed_days", recipe.elapsedDays);
     cJSON_AddNumberToObject(run, "max_days", recipe.maximumDays);
     numberOrNull(run, "gravity_limit", recipe.gravityLimit, recipe.hasGravityLimit);
+    cJSON_AddBoolToObject(run, "use_time", recipe.useTime);
+    cJSON_AddBoolToObject(run, "use_gravity", recipe.hasGravityLimit);
+    cJSON_AddBoolToObject(run, "use_temperature", recipe.useTemperature);
+    cJSON_AddStringToObject(run, "condition_mode", recipe.conditionMode == RECIPE_CONDITION_ALL ? "all" : "any");
     cJSON_AddNumberToObject(run, "confirmation_count", recipe.confirmationCount);
+    cJSON_AddNumberToObject(run, "temp_confirmation_count", recipe.tempConfirmationCount);
     cJSON_AddBoolToObject(run, "gravity_available", recipe.gravityAvailable);
+    cJSON_AddBoolToObject(run, "all_sensors_failed", recipe.allSensorsFailed);
     cJSON_AddBoolToObject(run, "storage_ok", recipe.storageOk);
     cJSON_AddNumberToObject(run, "reason", recipe.reason);
     cJSON_AddNumberToObject(run, "last_error", recipe.lastError);
@@ -195,8 +212,20 @@ static esp_err_t statusPage(httpd_req_t *request) {
     cJSON_AddNumberToObject(caps, "max_json_bytes", RECIPE_JSON_MAX);
     cJSON_AddBoolToObject(caps, "uplink_configurable", wifi_station_can_configure());
     cJSON_AddBoolToObject(caps, "uplink_enterprise", wifi_station_supports_enterprise());
-    if (cJSON_GetArraySize(root) != 6 || cJSON_GetArraySize(sensors) != 4 ||
-        cJSON_GetArraySize(controller) != 10 || cJSON_GetArraySize(run) != 14 || cJSON_GetArraySize(caps) != 6) {
+    cJSON_AddNumberToObject(timings, "ds_sample_ms", timingsCfg.dsSampleMs);
+    cJSON_AddNumberToObject(timings, "control_period_ms", timingsCfg.controlPeriodMs);
+    cJSON_AddNumberToObject(timings, "compressor_off_s", timingsCfg.compressorOffS);
+    cJSON_AddNumberToObject(timings, "compressor_on_s", timingsCfg.compressorOnS);
+    cJSON_AddNumberToObject(timings, "changeover_s", timingsCfg.changeoverS);
+    cJSON_AddNumberToObject(timings, "ds_failsafe_ms", timingsCfg.dsFailsafeMs);
+    cJSON_AddNumberToObject(timings, "ispindel_stale_s", timingsCfg.ispindelStaleS);
+    cJSON_AddNumberToObject(timings, "mqtt_interval_s", timingsCfg.mqttIntervalS);
+    cJSON_AddNumberToObject(timings, "recipe_period_ms", timingsCfg.recipePeriodMs);
+    cJSON_AddNumberToObject(timings, "recipe_save_s", timingsCfg.recipeSaveS);
+    cJSON_AddNumberToObject(timings, "telegram_deviation_s", timingsCfg.telegramDeviationS);
+    if (cJSON_GetArraySize(root) != 7 || cJSON_GetArraySize(sensors) != 4 ||
+        cJSON_GetArraySize(controller) != 12 || cJSON_GetArraySize(run) != 20 ||
+        cJSON_GetArraySize(caps) != 6 || cJSON_GetArraySize(timings) != 11) {
         cJSON_Delete(root);
         return message(request, "503 Service Unavailable", "{\"error\":\"no_memory\"}");
     }
@@ -351,6 +380,80 @@ static esp_err_t saveHysteresis(httpd_req_t *request) {
     return settingsResult(request, result, "{\"error\":\"invalid_hysteresis\"}");
 }
 
+static esp_err_t saveTimings(httpd_req_t *request) {
+    cJSON *settings = readSettings(request, 11);
+    if (!settings) return ESP_FAIL;
+    int dsSampleMs, controlPeriodMs, compressorOffS, compressorOnS, changeoverS;
+    int dsFailsafeMs, ispindelStaleS, mqttIntervalS, recipePeriodMs, recipeSaveS, telegramDevS;
+    const bool valid =
+        getInteger(settings, "ds_sample_ms", TIMING_DS_SAMPLE_MIN_MS, TIMING_DS_SAMPLE_MAX_MS, &dsSampleMs) &&
+        getInteger(settings, "control_period_ms", TIMING_CONTROL_PERIOD_MIN_MS, TIMING_CONTROL_PERIOD_MAX_MS, &controlPeriodMs) &&
+        getInteger(settings, "compressor_off_s", TIMING_COMPRESSOR_OFF_MIN_S, TIMING_COMPRESSOR_OFF_MAX_S, &compressorOffS) &&
+        getInteger(settings, "compressor_on_s", TIMING_COMPRESSOR_ON_MIN_S, TIMING_COMPRESSOR_ON_MAX_S, &compressorOnS) &&
+        getInteger(settings, "changeover_s", TIMING_CHANGEOVER_MIN_S, TIMING_CHANGEOVER_MAX_S, &changeoverS) &&
+        getInteger(settings, "ds_failsafe_ms", TIMING_DS_FAILSAFE_MIN_MS, TIMING_DS_FAILSAFE_MAX_MS, &dsFailsafeMs) &&
+        getInteger(settings, "ispindel_stale_s", TIMING_ISPINDEL_STALE_MIN_S, TIMING_ISPINDEL_STALE_MAX_S, &ispindelStaleS) &&
+        getInteger(settings, "mqtt_interval_s", TIMING_MQTT_INTERVAL_MIN_S, TIMING_MQTT_INTERVAL_MAX_S, &mqttIntervalS) &&
+        getInteger(settings, "recipe_period_ms", TIMING_RECIPE_PERIOD_MIN_MS, TIMING_RECIPE_PERIOD_MAX_MS, &recipePeriodMs) &&
+        getInteger(settings, "recipe_save_s", TIMING_RECIPE_SAVE_MIN_S, TIMING_RECIPE_SAVE_MAX_S, &recipeSaveS) &&
+        getInteger(settings, "telegram_deviation_s", TIMING_TELEGRAM_DEV_MIN_S, TIMING_TELEGRAM_DEV_MAX_S, &telegramDevS);
+    cJSON_Delete(settings);
+    if (!valid) return settingsResult(request, ESP_ERR_INVALID_ARG, "{\"error\":\"invalid_timings\"}");
+    const SystemTimings candidate = {
+        .dsSampleMs = (uint32_t)dsSampleMs,
+        .controlPeriodMs = (uint32_t)controlPeriodMs,
+        .compressorOffS = (uint32_t)compressorOffS,
+        .compressorOnS = (uint32_t)compressorOnS,
+        .changeoverS = (uint32_t)changeoverS,
+        .dsFailsafeMs = (uint32_t)dsFailsafeMs,
+        .ispindelStaleS = (uint32_t)ispindelStaleS,
+        .mqttIntervalS = (uint32_t)mqttIntervalS,
+        .recipePeriodMs = (uint32_t)recipePeriodMs,
+        .recipeSaveS = (uint32_t)recipeSaveS,
+        .telegramDeviationS = (uint32_t)telegramDevS,
+    };
+    return settingsResult(request, system_timings_set(&candidate), "{\"error\":\"invalid_timings\"}");
+}
+
+static esp_err_t scanWifi(httpd_req_t *request) {
+    if (!authorized(request, true)) return ESP_FAIL;
+    WifiScanNetwork *networks = calloc(WIFI_SCAN_MAX_RESULTS, sizeof(*networks));
+    if (!networks) return message(request, "503 Service Unavailable", "{\"error\":\"no_memory\"}");
+    size_t count = 0;
+    const esp_err_t scanResult = wifi_station_scan(networks, WIFI_SCAN_MAX_RESULTS, &count);
+    if (scanResult != ESP_OK) {
+        free(networks);
+        return message(request, "503 Service Unavailable", "{\"error\":\"wifi_scan_failed\"}");
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *list = root ? cJSON_AddArrayToObject(root, "networks") : NULL;
+    if (!list) {
+        free(networks);
+        cJSON_Delete(root);
+        return message(request, "503 Service Unavailable", "{\"error\":\"no_memory\"}");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        cJSON *item = cJSON_CreateObject();
+        if (!item || !cJSON_AddItemToArray(list, item)) {
+            cJSON_Delete(item);
+            free(networks);
+            cJSON_Delete(root);
+            return message(request, "503 Service Unavailable", "{\"error\":\"no_memory\"}");
+        }
+        const char *auth = networks[i].auth == WIFI_NET_AUTH_OPEN ? "open" :
+            networks[i].auth == WIFI_NET_AUTH_ENTERPRISE ? "enterprise" : "personal";
+        if (!cJSON_AddStringToObject(item, "ssid", networks[i].ssid) ||
+            !cJSON_AddNumberToObject(item, "rssi", networks[i].rssi) ||
+            !cJSON_AddStringToObject(item, "auth", auth)) {
+            free(networks);
+            cJSON_Delete(root);
+            return message(request, "503 Service Unavailable", "{\"error\":\"no_memory\"}");
+        }
+    }
+    free(networks);
+    return sendObject(request, root);
+}
+
 static esp_err_t skipRecipeStep(httpd_req_t *request) {
     cJSON *settings = readSettings(request, 1);
     if (!settings) return ESP_FAIL;
@@ -388,7 +491,9 @@ esp_err_t local_web_ui_register(httpd_handle_t server, bool (*localClient)(httpd
         {.uri = "/api/recipe/cancel", .method = HTTP_POST, .handler = cancelRecipe},
         {.uri = "/api/recipe/skip", .method = HTTP_POST, .handler = skipRecipeStep},
         {.uri = "/api/settings/wifi", .method = HTTP_POST, .handler = saveUplink},
+        {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = scanWifi},
         {.uri = "/api/settings/hysteresis", .method = HTTP_POST, .handler = saveHysteresis},
+        {.uri = "/api/settings/timings", .method = HTTP_POST, .handler = saveTimings},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
         const esp_err_t result = httpd_register_uri_handler(server, &routes[i]);

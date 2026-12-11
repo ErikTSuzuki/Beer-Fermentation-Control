@@ -1,5 +1,6 @@
 #include "FermentationRecipe.h"
 #include "IspindelReceiver.h"
+#include "SystemTimings.h"
 #include "TemperatureControl.h"
 #include "sdkconfig.h"
 
@@ -34,6 +35,29 @@ typedef struct {
     FermentationRecipe recipe;
 } RecipeCommand;
 typedef struct {
+    char name[RECIPE_NAME_SIZE];
+    float targetC;
+    int64_t maximumUs;
+    float gravityLimit;
+    bool hasGravityLimit;
+} LegacyFermentationStepV1;
+
+typedef struct {
+    char name[RECIPE_NAME_SIZE];
+    uint8_t gravityUnit;
+    uint8_t confirmationSamples;
+    uint8_t stepCount;
+    LegacyFermentationStepV1 steps[RECIPE_MAX_STEPS];
+} LegacyFermentationRecipeV1;
+
+typedef struct {
+    uint32_t magic, version;
+    LegacyFermentationRecipeV1 recipe;
+    uint8_t state, reason, stepIndex;
+    int64_t elapsedUs;
+} SavedRecipeV1;
+
+typedef struct {
     uint32_t magic, version;
     FermentationRecipe recipe;
     uint8_t state, reason, stepIndex;
@@ -59,6 +83,9 @@ static bool disableControl(void) {
 
 static bool applyTarget(void) {
     if (progress.state != RECIPE_RUNNING && progress.state != RECIPE_COMPLETED) return true;
+    if (progress.state == RECIPE_COMPLETED && progress.reason == RECIPE_REASON_SENSOR_FAILSAFE) {
+        return disableControl();
+    }
     if (temperature_control_set_target(recipe.steps[progress.stepIndex].targetC, true)) return true;
     progress.state = RECIPE_FAULT;
     lastError = ESP_ERR_INVALID_STATE;
@@ -68,7 +95,7 @@ static bool applyTarget(void) {
 
 static void saveProgress(int64_t nowUs) {
     lastSaveAttemptUs = nowUs;
-    SavedRecipe saved = {.magic = UINT32_C(0x52435031), .version = 1,
+    SavedRecipe saved = {.magic = UINT32_C(0x52435031), .version = 2,
         .recipe = recipe, .state = (uint8_t)progress.state, .reason = (uint8_t)progress.reason,
         .stepIndex = progress.stepIndex, .elapsedUs = progress.elapsedUs};
     esp_err_t result = storageOpen
@@ -82,12 +109,13 @@ static void saveProgress(int64_t nowUs) {
     } else lastError = ESP_OK;
 }
 
-static void publishStatus(bool gravityAvailable, int64_t nowUs) {
+static void publishStatus(bool gravityAvailable, bool allSensorsFailed, int64_t nowUs) {
     FermentationRecipeStatus status = {.state = progress.state, .reason = progress.reason,
         .stepIndex = progress.stepIndex, .stepCount = recipe.stepCount,
         .gravityUnit = recipe.gravityUnit, .confirmationCount = progress.confirmationCount,
-        .gravityAvailable = gravityAvailable, .storageOk = storageOk,
-        .lastError = lastError, .updatedAtUs = nowUs, .revision = revision};
+        .tempConfirmationCount = progress.tempConfirmationCount,
+        .gravityAvailable = gravityAvailable, .allSensorsFailed = allSensorsFailed,
+        .storageOk = storageOk, .lastError = lastError, .updatedAtUs = nowUs, .revision = revision};
     memcpy(status.recipeName, recipe.name, sizeof(status.recipeName));
     if (recipe.stepCount && progress.stepIndex < recipe.stepCount) {
         const FermentationStep *step = &recipe.steps[progress.stepIndex];
@@ -96,6 +124,9 @@ static void publishStatus(bool gravityAvailable, int64_t nowUs) {
         status.elapsedDays = (double)progress.elapsedUs / RECIPE_DAY_US;
         status.maximumDays = (double)step->maximumUs / RECIPE_DAY_US;
         status.hasGravityLimit = step->hasGravityLimit;
+        status.useTime = step->useTime;
+        status.useTemperature = step->useTemperature;
+        status.conditionMode = step->conditionMode;
         status.gravityLimit = step->gravityLimit;
     }
     xQueueOverwrite(statuses, &status);
@@ -121,12 +152,42 @@ static RecipeGravitySample gravitySample(void) {
         .bootId = reading.packet.header.bootId, .sequence = reading.packet.header.sequence};
 }
 
+static RecipeTemperatureSample temperatureSample(int64_t nowUs, uint32_t controlPeriodMs) {
+    TemperatureControlStatus control = {0};
+    TemperatureControlSettings settings = {0};
+    temperature_control_get_settings(&settings);
+    int64_t maxAgeUs = (int64_t)controlPeriodMs * 4000;
+    if (maxAgeUs < INT64_C(2000000)) maxAgeUs = INT64_C(2000000);
+    const bool ok = temperature_control_latest(&control) && control.sensorValid &&
+        nowUs >= control.updatedAtUs && nowUs - control.updatedAtUs <= maxAgeUs;
+    return (RecipeTemperatureSample){
+        .valid = ok,
+        .temperatureC = control.measuredC,
+        .heatingDiffC = settings.heatingDifferentialC,
+        .coolingDiffC = settings.coolingDifferentialC,
+    };
+}
+
+static const char *reasonName(FermentationRecipeReason reason) {
+    switch (reason) {
+        case RECIPE_REASON_SKIPPED: return "MANUAL";
+        case RECIPE_REASON_GRAVITY: return "DENSIDADE";
+        case RECIPE_REASON_TEMPERATURE: return "TEMPERATURA";
+        case RECIPE_REASON_COMBINED: return "COMBINADO";
+        case RECIPE_REASON_SENSOR_FAILSAFE: return "FAILSAFE SENSORES";
+        default: return "TEMPO";
+    }
+}
+
 static void recipeTask(void *context) {
     (void)context;
     RecipeCommand command;
     TickType_t lastWake = xTaskGetTickCount();
-    const int64_t maxAge = (int64_t)CONFIG_BEER_ISPINDEL_STALE_SECONDS * 1000000;
     for (;;) {
+        SystemTimings timings;
+        system_timings_get(&timings);
+        const int64_t maxAge = (int64_t)timings.ispindelStaleS * 1000000;
+        const int64_t saveIntervalUs = (int64_t)timings.recipeSaveS * 1000000;
         xSemaphoreTake(recipeLock, portMAX_DELAY);
         int64_t nowUs = esp_timer_get_time();
         bool advanced = false;
@@ -160,43 +221,90 @@ static void recipeTask(void *context) {
 
         const RecipeGravitySample sample = gravitySample();
         nowUs = esp_timer_get_time();
-        const bool gravityAvailable = sample.valid && sample.unit == recipe.gravityUnit &&
-            fermentation_recipe_gravity_valid(sample.unit, sample.gravity) &&
-            sample.receivedAtUs >= 0 && sample.receivedAtUs <= nowUs &&
-            nowUs - sample.receivedAtUs <= maxAge;
-        if (advanced || fermentation_recipe_tick(&recipe, &progress, sample, maxAge, nowUs)) {
+        const RecipeTemperatureSample tempSample = temperatureSample(nowUs, timings.controlPeriodMs);
+        const bool gravityAlive = sample.valid && sample.receivedAtUs >= 0 &&
+            sample.receivedAtUs <= nowUs && nowUs - sample.receivedAtUs <= maxAge;
+        const bool gravityAvailable = gravityAlive && sample.unit == recipe.gravityUnit &&
+            fermentation_recipe_gravity_valid(sample.unit, sample.gravity);
+        const bool allSensorsFailed = !tempSample.valid && !gravityAlive;
+        if (advanced || fermentation_recipe_tick(&recipe, &progress, sample, tempSample, maxAge, nowUs)) {
             ++revision;
             if (!applyTarget() && advanced) result.error = ESP_FAIL;
             saveProgress(nowUs);
             ESP_LOGI(TAG, "Etapa %u/%u '%s' | alvo=%.2f C | motivo=%s | %s",
                      progress.stepIndex + 1, recipe.stepCount, recipe.steps[progress.stepIndex].name,
                      (double)recipe.steps[progress.stepIndex].targetC,
-                     progress.reason == RECIPE_REASON_SKIPPED ? "MANUAL" :
-                     progress.reason == RECIPE_REASON_GRAVITY ? "DENSIDADE" : "TEMPO",
-                     progress.state == RECIPE_COMPLETED ? "CONCLUIDA; MANTENDO ALVO" : "EM EXECUCAO");
+                     reasonName(progress.reason),
+                     progress.state == RECIPE_COMPLETED
+                         ? (progress.reason == RECIPE_REASON_SENSOR_FAILSAFE
+                             ? "ENCERRADA POR FAILSAFE DE SENSORES" : "CONCLUIDA; MANTENDO ALVO")
+                         : "EM EXECUCAO");
         } else if (((progress.state == RECIPE_RUNNING) &&
-            nowUs - lastSaveAttemptUs >= INT64_C(900000000)) ||
+            nowUs - lastSaveAttemptUs >= saveIntervalUs) ||
             (pendingSave && nowUs - lastSaveAttemptUs >= INT64_C(60000000))) {
             saveProgress(nowUs);
         }
-        publishStatus(gravityAvailable, nowUs);
+        publishStatus(gravityAvailable, allSensorsFailed, nowUs);
         if (result.ticket) {
             result.storageOk = storageOk;
             xQueueOverwrite(remoteResults, &result);
         }
         xSemaphoreGive(recipeLock);
-        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(1000));
+        const TickType_t periodTicks = pdMS_TO_TICKS(timings.recipePeriodMs);
+        if (xTaskGetTickCount() - lastWake >= periodTicks) lastWake = xTaskGetTickCount();
+        vTaskDelayUntil(&lastWake, periodTicks);
     }
 }
 
 static esp_err_t restoreProgress(void) {
+    size_t blobSize = 0;
+    esp_err_t result = nvs_get_blob(storage, "run", NULL, &blobSize);
+    if (result != ESP_OK) return result;
+
     SavedRecipe *saved = calloc(1, sizeof(*saved));
     if (!saved) return ESP_ERR_NO_MEM;
-    size_t size = sizeof(*saved);
-    esp_err_t result = nvs_get_blob(storage, "run", saved, &size);
+
+    if (blobSize == sizeof(SavedRecipe)) {
+        result = nvs_get_blob(storage, "run", saved, &blobSize);
+        if (result == ESP_OK && (saved->magic != UINT32_C(0x52435031) || saved->version != 2)) {
+            result = ESP_ERR_INVALID_STATE;
+        }
+    } else if (blobSize == sizeof(SavedRecipeV1)) {
+        SavedRecipeV1 *legacy = calloc(1, sizeof(*legacy));
+        if (!legacy) { free(saved); return ESP_ERR_NO_MEM; }
+        result = nvs_get_blob(storage, "run", legacy, &blobSize);
+        if (result == ESP_OK && legacy->magic == UINT32_C(0x52435031) && legacy->version == 1) {
+            saved->magic = legacy->magic;
+            saved->version = 2;
+            memcpy(saved->recipe.name, legacy->recipe.name, sizeof(saved->recipe.name));
+            saved->recipe.gravityUnit = legacy->recipe.gravityUnit;
+            saved->recipe.confirmationSamples = legacy->recipe.confirmationSamples;
+            saved->recipe.stepCount = legacy->recipe.stepCount;
+            const unsigned count = legacy->recipe.stepCount <= RECIPE_MAX_STEPS ? legacy->recipe.stepCount : 0;
+            for (unsigned i = 0; i < count; ++i) {
+                memcpy(saved->recipe.steps[i].name, legacy->recipe.steps[i].name, sizeof(saved->recipe.steps[i].name));
+                saved->recipe.steps[i].targetC = legacy->recipe.steps[i].targetC;
+                saved->recipe.steps[i].maximumUs = legacy->recipe.steps[i].maximumUs;
+                saved->recipe.steps[i].gravityLimit = legacy->recipe.steps[i].gravityLimit;
+                saved->recipe.steps[i].hasGravityLimit = legacy->recipe.steps[i].hasGravityLimit;
+                saved->recipe.steps[i].useTime = true;
+                saved->recipe.steps[i].useTemperature = false;
+                saved->recipe.steps[i].conditionMode = RECIPE_CONDITION_ANY;
+            }
+            saved->state = legacy->state;
+            saved->reason = legacy->reason;
+            saved->stepIndex = legacy->stepIndex;
+            saved->elapsedUs = legacy->elapsedUs;
+        } else {
+            result = ESP_ERR_INVALID_STATE;
+        }
+        free(legacy);
+    } else {
+        result = ESP_ERR_INVALID_STATE;
+    }
+
     if (result == ESP_OK) {
-        bool valid = size == sizeof(*saved) && saved->magic == UINT32_C(0x52435031) &&
-            saved->version == 1 && saved->reason <= RECIPE_REASON_SKIPPED;
+        bool valid = saved->reason <= RECIPE_REASON_SENSOR_FAILSAFE;
         if (saved->state != RECIPE_IDLE) {
             valid = valid && (saved->state == RECIPE_RUNNING || saved->state == RECIPE_COMPLETED) &&
                 fermentation_recipe_valid(&saved->recipe) && targetsValid(&saved->recipe) &&
@@ -252,7 +360,7 @@ esp_err_t fermentation_recipe_start(void) {
     }
     lastSaveAttemptUs = esp_timer_get_time();
     if (fermentation_recipe_valid(&recipe)) xQueueOverwrite(profiles, &recipe);
-    publishStatus(false, lastSaveAttemptUs);
+    publishStatus(false, false, lastSaveAttemptUs);
     if (xTaskCreate(recipeTask, "fermentation_recipe", 8192, NULL, 2, NULL) == pdPASS) return ESP_OK;
     if (storageOpen) { nvs_close(storage); storageOpen = false; }
 noMemory:

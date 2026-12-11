@@ -287,6 +287,130 @@ esp_err_t wifi_station_set_uplink_remote(const char *ssid, const char *password,
     return setUplink(ssid, password, username, identity, 2500);
 }
 
+#if CONFIG_BEER_WIFI_UPLINK_ENABLED
+static WifiNetworkAuth classifyAuthMode(wifi_auth_mode_t mode) {
+    if (mode == WIFI_AUTH_OPEN) return WIFI_NET_AUTH_OPEN;
+    if (mode == WIFI_AUTH_WPA2_ENTERPRISE
+#ifdef WIFI_AUTH_WPA3_ENTERPRISE
+        || mode == WIFI_AUTH_WPA3_ENTERPRISE
+#endif
+#ifdef WIFI_AUTH_WPA2_WPA3_ENTERPRISE
+        || mode == WIFI_AUTH_WPA2_WPA3_ENTERPRISE
+#endif
+#ifdef WIFI_AUTH_WPA3_ENT_192
+        || mode == WIFI_AUTH_WPA3_ENT_192
+#endif
+    ) return WIFI_NET_AUTH_ENTERPRISE;
+    return WIFI_NET_AUTH_PERSONAL;
+}
+#endif
+
+esp_err_t wifi_station_scan(WifiScanNetwork *results, size_t maxResults, size_t *outCount) {
+    if (!results || !maxResults || !outCount) return ESP_ERR_INVALID_ARG;
+    *outCount = 0;
+#if CONFIG_BEER_WIFI_UPLINK_ENABLED
+    if (!uplinkLock || !wifiEvents) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(uplinkLock, portMAX_DELAY);
+
+    // Se a STA estiver no meio de uma tentativa de conexao, interrompe antes do scan.
+    const EventBits_t bits = xEventGroupGetBits(wifiEvents);
+    if ((bits & WIFI_CONNECTING_BIT) && !(bits & WIFI_ASSOCIATED_BIT)) {
+        xEventGroupClearBits(wifiEvents, WIFI_DISCONNECTED_BIT);
+        if (esp_wifi_disconnect() == ESP_OK) {
+            (void)xEventGroupWaitBits(wifiEvents, WIFI_DISCONNECTED_BIT, pdTRUE, pdFALSE,
+                                      pdMS_TO_TICKS(500));
+        }
+        xEventGroupClearBits(wifiEvents, WIFI_CONNECTING_BIT);
+    }
+
+    wifi_scan_config_t config = {
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .scan_time.active = {.min = 30, .max = 100},
+    };
+    esp_err_t result = esp_wifi_scan_start(&config, true);
+    if (result != ESP_OK) {
+        xSemaphoreGive(uplinkLock);
+        return result;
+    }
+
+    uint16_t apCount = 0;
+    result = esp_wifi_scan_get_ap_num(&apCount);
+    if (result != ESP_OK || apCount == 0) {
+        xSemaphoreGive(uplinkLock);
+        return result;
+    }
+
+    uint16_t fetchCount = apCount > 32U ? 32U : apCount;
+    wifi_ap_record_t *records = calloc(fetchCount, sizeof(*records));
+    if (!records) {
+        esp_wifi_clear_ap_list();
+        xSemaphoreGive(uplinkLock);
+        return ESP_ERR_NO_MEM;
+    }
+    result = esp_wifi_scan_get_ap_records(&fetchCount, records);
+    xSemaphoreGive(uplinkLock);
+    if (result != ESP_OK) {
+        free(records);
+        return result;
+    }
+
+    size_t count = 0;
+    for (uint16_t i = 0; i < fetchCount; ++i) {
+        char ssid[33] = {0};
+        memcpy(ssid, records[i].ssid, 32);
+        if (!ssid[0] || strcmp(ssid, CONFIG_BEER_AP_SSID) == 0) continue;
+
+        bool duplicate = false;
+        for (size_t j = 0; j < count; ++j) {
+            if (strcmp(results[j].ssid, ssid) == 0) {
+                duplicate = true;
+                if (records[i].rssi > results[j].rssi) {
+                    results[j].rssi = records[i].rssi;
+                    results[j].auth = classifyAuthMode(records[i].authmode);
+                }
+                break;
+            }
+        }
+        if (duplicate) continue;
+
+        if (count < maxResults) {
+            strcpy(results[count].ssid, ssid);
+            results[count].rssi = records[i].rssi;
+            results[count].auth = classifyAuthMode(records[i].authmode);
+            ++count;
+        } else {
+            // Substitui o sinal mais fraco se o novo for mais forte.
+            size_t weakest = 0;
+            for (size_t j = 1; j < count; ++j) {
+                if (results[j].rssi < results[weakest].rssi) weakest = j;
+            }
+            if (records[i].rssi > results[weakest].rssi) {
+                strcpy(results[weakest].ssid, ssid);
+                results[weakest].rssi = records[i].rssi;
+                results[weakest].auth = classifyAuthMode(records[i].authmode);
+            }
+        }
+    }
+    free(records);
+
+    // Ordena por RSSI decrescente (sinal mais forte primeiro).
+    for (size_t i = 1; i < count; ++i) {
+        const WifiScanNetwork item = results[i];
+        size_t j = i;
+        while (j > 0 && results[j - 1].rssi < item.rssi) {
+            results[j] = results[j - 1];
+            --j;
+        }
+        results[j] = item;
+    }
+    *outCount = count;
+    return ESP_OK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
 void wifi_station_initialize(void) {
     wifiEvents = xEventGroupCreate();
     if (!wifiEvents) abort();

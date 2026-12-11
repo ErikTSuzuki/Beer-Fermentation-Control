@@ -4,8 +4,15 @@
 #include "esp_err.h"
 #include "TemperatureControlLogic.h"
 
+typedef enum {
+    TEMP_SOURCE_NONE = 0,
+    TEMP_SOURCE_DS18B20 = 1,
+    TEMP_SOURCE_ISPINDEL = 2,
+} TemperatureSource;
+
 typedef struct {
     TemperatureControlState state;
+    TemperatureSource sensorSource;
     float targetC;
     float measuredC;
     bool sensorValid;
@@ -34,5 +41,6 @@ bool temperature_control_target_valid(float targetC);
 void temperature_control_get_settings(TemperatureControlSettings *current);
 bool temperature_control_latest(TemperatureControlStatus *status);
 const char *temperature_control_state_name(TemperatureControlState state);
+const char *temperature_control_source_name(TemperatureSource source);
 
 #endif
